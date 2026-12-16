@@ -7,7 +7,7 @@
     {
       "binding": "DB",
       "database_name": "taskbot-db",
-      "database_id": "PASTE_YOUR_DATABASE_ID"
+      "database_id": "bd4e9f2c-229b-4160-838e-492838526863"
     }
   ]
 }
