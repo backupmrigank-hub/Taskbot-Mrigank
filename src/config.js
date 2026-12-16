@@ -1,0 +1,34 @@
+// Everything you might want to tweak lives here.
+
+export const IST_OFFSET_MS = 330 * 60 * 1000; // IST = UTC + 5:30
+export const UNIT_MS = { m: 60000, h: 3600000, d: 86400000 };
+
+// Order here = order of sections in /todo (Meetings & Events stays last)
+export const CATEGORIES = {
+  academics: "📚 Academics",
+  club: "🏛️ Club",
+  internship: "💼 Internships/Applications",
+  social: "🎉 Social",
+  event: "🗓️ Meetings & Events",
+};
+
+// How many days before a deadline a task starts showing in the daily digest.
+// Override per task with `show:` on /add or /delay.
+export const SHOW_DAYS = { academics: 7, internship: 7, club: 3, social: 1, event: 2 };
+export const FALLBACK_SHOW_DAYS = 3;
+
+// Reminders used when /add has a deadline but no `remind`
+export const DEFAULT_REMIND = "daily:3d, 6h, 3h, 30m";
+export const DAILY_REMINDER_HOUR = 9; // IST hour for "daily:" reminders (override with @H)
+export const MAX_TASKS_PER_RUN = 8; // tasks reminded per minute-tick
+
+// Morning digest
+export const DIGEST_DEFAULT_TIME = "09:00"; // IST, 24-hour
+export const DIGEST_PRIORITY_FIRST = true; // high priority first inside each digest section (false = pure chronological)
+
+export const HIGH_MARK = "🔴";
+export const COLORS = { digest: 0xf5a623, list: 0x5865f2, expanded: 0x2ecc71 };
+
+// Discord embed limits (kept safely under the real ones)
+export const EMBED_DESC_MAX = 3800;
+export const MESSAGE_EMBED_CHARS_MAX = 5600;
