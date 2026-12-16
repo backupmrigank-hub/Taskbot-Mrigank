@@ -1,0 +1,11 @@
+// To add a command: create it in one of these files (or a new one), add it to the list below,
+// push to GitHub, then visit /register?key=YOUR_REGISTER_KEY once.
+import { add } from "./add.js";
+import { today, todo } from "./lists.js";
+import { delay, done, note, priority } from "./manage.js";
+import { digest, ping } from "./system.js";
+
+const COMMANDS = [add, todo, today, done, delay, note, priority, digest, ping];
+
+export const DEFINITIONS = COMMANDS.map((c) => c.definition);
+export const HANDLERS = Object.fromEntries(COMMANDS.map((c) => [c.definition.name, c.run]));
