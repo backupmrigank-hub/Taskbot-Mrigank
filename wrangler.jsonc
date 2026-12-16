@@ -2,11 +2,12 @@
   "name": "taskbot",
   "main": "src/index.js",
   "compatibility_date": "2025-06-01",
+  "triggers": { "crons": ["* * * * *"] },
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "taskbot-db",
-      "database_id": "bd4e9f2c-229b-4160-838e-492838526863"
+      "database_id": "PASTE_YOUR_DATABASE_ID"
     }
   ]
 }
