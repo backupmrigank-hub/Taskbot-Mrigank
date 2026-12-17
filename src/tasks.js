@@ -217,6 +217,13 @@ export async function recentClears(env) {
   return results;
 }
 
+// Every note that can still be restored: [{ id, text, batch }]
+export async function clearedNotes(env) {
+  await ensureNotes(env);
+  const { results } = await env.DB.prepare("SELECT id, text, batch FROM cleared_notes ORDER BY id").all();
+  return results;
+}
+
 // Puts one clear's notes back, with their old numbers. Returns the restored notes.
 export async function restoreNotes(env, batch) {
   const { results } = await env.DB.prepare("SELECT id, text FROM cleared_notes WHERE batch = ? ORDER BY id").bind(batch).all();
