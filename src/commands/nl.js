@@ -2,8 +2,8 @@
 // turns the sentence into options for the existing commands, which then run as usual.
 import { InteractionResponseType } from "discord-interactions";
 import { CATEGORIES } from "../config.js";
-import { listOpen } from "../tasks.js";
-import { addDaysKey, dateKeyLabel, formatIST, istNowParts, pad2, parseDeadlineIST } from "../time.js";
+import { getOpenByNum, listOpen } from "../tasks.js";
+import { addDaysKey, dateKeyLabel, dayDiffIST, formatIST, istNowParts, pad2, parseDeadlineIST, parseShift } from "../time.js";
 import { reply } from "../discord.js";
 import { add, sub } from "./add.js";
 import { today, todo } from "./lists.js";
@@ -92,7 +92,7 @@ Formats:
 - category is one of: ${Object.keys(CATEGORIES).join(", ")}
 - deadline and to: DD-MM-YYYY HH:MM, 24-hour IST. Date but no time -> 23:59. "end of day" or "EOD" 23:59, "morning" 09:00, "afternoon" 15:00, "evening" 18:00, "night" 21:00. For meetings and events the deadline is the start time.
 - remind: comma-separated. 6h / 30m / 2d = that long before the deadline; daily:3d = every day for 3 days before; daily:3d@18 = same at 6 PM; every:30m = repeat until the deadline; every:30m@3h = repeat only in the last 3 hours; +1d = after the deadline; none = off
-- show: days before the deadline it appears in the daily list, e.g. 7d
+- show: when the task starts appearing in the daily digest/list. "today" = from today; a date DD-MM-YYYY = from that date; 7d = 7 days before the deadline; "default" = back to normal (edit only). Don't do the date math yourself.
 
 Output format: {"actions": [{"command": "...", ...fields}], "question": "..."}
 "actions" must contain at least one action whenever the message asks for anything. Leave it empty ONLY when you are asking a question in "question".
@@ -104,6 +104,24 @@ Examples:
 "club meeting tomorrow 4pm, important" -> {"actions":[{"command":"add","title":"Club meeting","category":"event","deadline":"${tomorrow} 16:00","priority":"high"}]}
 "buy a notebook" -> {"actions":[{"command":"add","title":"Buy a notebook","category":"academics"}]}
 "undo that" -> {"actions":[{"command":"undo"}]}
+"bring back the one I finished before that" -> {"actions":[{"command":"undo","which":2}]}
+The next examples assume an open task "#41 Marketing quiz". Always take the real number from the open tasks list.
+"show the marketing quiz on my digest from today itself" -> {"actions":[{"command":"edit","id":41,"show":"today"}]}
+"start showing the quiz 5 days before" -> {"actions":[{"command":"edit","id":41,"show":"5d"}]}
+"rename the quiz to marketing midterm" -> {"actions":[{"command":"edit","id":41,"title":"Marketing midterm"}]}
+"move the quiz to club" -> {"actions":[{"command":"edit","id":41,"category":"club"}]}
+"quiz has no deadline anymore" -> {"actions":[{"command":"edit","id":41,"deadline":"none"}]}
+"quiz is now due tomorrow 5pm" -> {"actions":[{"command":"edit","id":41,"deadline":"${tomorrow} 17:00"}]}
+"remind me 2 hours before the quiz" -> {"actions":[{"command":"edit","id":41,"remind":"2h"}]}
+"stop reminding me about the quiz" -> {"actions":[{"command":"edit","id":41,"remind":"none"}]}
+"push the quiz by a week" -> {"actions":[{"command":"delay","id":41,"by":"7d"}]}
+"done with the quiz" -> {"actions":[{"command":"done","id":41}]}
+"note on the quiz: chapters 3 to 5" -> {"actions":[{"command":"note","id":41,"text":"chapters 3 to 5"}]}
+"the quiz is urgent" -> {"actions":[{"command":"priority","id":41,"level":"high"}]}
+"add revise slides under the quiz" -> {"actions":[{"command":"sub","parent":41,"title":"Revise slides"}]}
+"show me everything about the quiz" -> {"actions":[{"command":"todo","id":41}]}
+"show my full list with reminders" -> {"actions":[{"command":"todo","view":"expanded"}]}
+"send tomorrow's digest at 7:30" -> {"actions":[{"command":"digest","time":"7:30"}]}
 A message that just names a thing to do, with or without a date, is an add.
 
 Rules:
@@ -124,6 +142,67 @@ export function fixDeadline(text) {
   return s;
 }
 
+// "2 days" -> "2d", "1 week" -> "7d", "30 minutes before" -> "30m"
+function shortDurations(text) {
+  return text
+    .replace(/\b(?:a|an|one)\s+(?=week|day|hour|hr|minute|min)/gi, "1 ")
+    .replace(/(\d+)\s*(?:weeks?|w)\b/gi, (_, n) => `${n * 7}d`)
+    .replace(/(\d+)\s*days?\b/gi, "$1d")
+    .replace(/(\d+)\s*(?:hours?|hrs?)\b/gi, "$1h")
+    .replace(/(\d+)\s*(?:minutes?|mins?)\b/gi, "$1m")
+    .replace(/\s+before\b/gi, "")
+    .trim();
+}
+
+// What a command still needs before it can run, or null if it's complete
+function problemWith(action) {
+  const c = action.command;
+  if (!TARGETS[c]) return `"${c}" is not a command`;
+  const o = cleanOpts(action);
+  const has = (...keys) => keys.some((k) => o[k] !== undefined);
+  if (["done", "edit", "delay", "note", "priority"].includes(c) && !has("id")) return `${c} needs id`;
+  if (["add", "sub"].includes(c) && !has("title")) return `${c} needs title`;
+  if (c === "sub" && !has("parent") && action.parent !== 0) return "sub needs parent";
+  if (c === "note" && !has("text")) return "note needs text";
+  if (c === "priority" && !["normal", "high"].includes(o.level)) return "priority needs level: normal or high";
+  if (c === "edit" && !has("title", "category", "deadline", "remind", "priority", "show", "note"))
+    return "edit needs at least one field to change (title, category, deadline, remind, priority, show or note) with its new value";
+  if (c === "delay" && !has("to", "by", "remind", "show")) return "delay needs to, by, remind or show";
+  return null;
+}
+
+// Turns show: "today" or a date into the "Nd before the deadline" the commands expect
+async function resolveShow(env, command, opts) {
+  if (opts.show === undefined) return null;
+  const v = opts.show.toLowerCase();
+  const dated = fixDeadline(v).match(/^(\d{1,2})-(\d{1,2})-(\d{4}) /);
+  if (v !== "today" && !dated) {
+    opts.show = v === "default" ? v : shortDurations(v);
+    return null;
+  }
+  let deadline = null;
+  const given = opts.deadline ?? opts.to;
+  if (given) {
+    if (given.toLowerCase() !== "none") {
+      deadline = parseDeadlineIST(given);
+      if (!deadline) return null; // the command will report the bad deadline
+    }
+  } else if (command === "edit" || command === "delay") {
+    const task = await getOpenByNum(env, opts.id);
+    if (!task) {
+      delete opts.show;
+      return `Couldn't find an open task #${opts.id}.`;
+    }
+    deadline = task.deadline;
+    if (deadline && opts.by) deadline = new Date(new Date(deadline).getTime() + (parseShift(opts.by) ?? 0)).toISOString();
+  }
+  if (!deadline) return "⚠️ Only tasks with a deadline appear in the digest. Give it a deadline first, e.g. `/t macro exam is on 22nd dec 10am, show it from today`.";
+  let from = new Date();
+  if (dated) from = new Date(Date.UTC(dated[3], dated[2] - 1, dated[1], 6));
+  opts.show = `${Math.max(0, dayDiffIST(deadline, from))}d`;
+  return null;
+}
+
 function cleanOpts(action) {
   const opts = {};
   for (const key of ALLOWED[action.command]) {
@@ -137,6 +216,12 @@ function cleanOpts(action) {
       if (!v) continue;
     }
     if (key === "deadline" || key === "to") v = fixDeadline(v);
+    if (key === "by") v = shortDurations(v);
+    if (key === "remind") v = shortDurations(v);
+    if (key === "level" || key === "priority") {
+      v = v.toLowerCase();
+      if (["urgent", "important"].includes(v)) v = "high";
+    }
     opts[key] = v;
   }
   if (action.command === "add" && !(opts.category in CATEGORIES)) opts.category = "academics";
@@ -168,18 +253,29 @@ async function understand(env, text) {
   // First try with JSON mode; if that errors or comes back empty, try once more without it.
   const attempts = [{ response_format: { type: "json_schema", json_schema: SCHEMA } }, {}];
   const seen = [];
+  let incomplete = null;
   for (const extra of attempts) {
     try {
       const out = await env.AI.run(MODEL, { messages, temperature: 0, max_tokens: 800, ...extra });
       const raw = out.response ?? out.choices?.[0]?.message?.content;
       let parsed = readJSON(raw);
       if (parsed?.command) parsed = { actions: [parsed] }; // a single action without the wrapper
-      if (Array.isArray(parsed?.actions) && (parsed.actions.length || parsed.question)) return parsed;
+      if (Array.isArray(parsed?.actions) && (parsed.actions.length || parsed.question)) {
+        const problems = parsed.actions.map(problemWith).filter(Boolean);
+        if (!problems.length) return parsed;
+        incomplete = parsed;
+        messages.push(
+          { role: "assistant", content: JSON.stringify(parsed) },
+          { role: "user", content: `That answer is incomplete: ${problems.join("; ")}. Send the full corrected JSON for my original message. If I really didn't give the information, return "actions": [] and ask me for it in "question".` }
+        );
+        continue;
+      }
       seen.push((typeof raw === "string" ? raw : JSON.stringify(raw ?? out)).slice(0, 300));
     } catch (e) {
       seen.push(`error: ${e.message.slice(0, 300)}`);
     }
   }
+  if (incomplete) return incomplete; // runAction explains what's missing
   throw new Error(seen.map((x, i) => `try ${i + 1}: ${x}`).join(" | "));
 }
 
@@ -198,6 +294,8 @@ async function runAction(c, action, lastAdded) {
   if (action.command === "priority" && !["normal", "high"].includes(opts.level)) {
     return { content: "⚠️ Priority can only be normal or high." };
   }
+  const showProblem = await resolveShow(c.env, action.command, opts);
+  if (showProblem) return { content: showProblem };
   const when = opts.deadline ?? opts.to;
   const iso = when && parseDeadlineIST(when);
   if (iso && new Date(iso) < new Date()) {
