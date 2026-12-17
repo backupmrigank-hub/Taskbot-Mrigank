@@ -1,8 +1,8 @@
-import { SHOW_DAYS, FALLBACK_SHOW_DAYS } from "./config.js";
+import { FALLBACK_SHOW_DAYS, FINISHED_BUFFER, SHOW_DAYS } from "./config.js";
 
 // `id` is the internal key (never changes). `num` is the number you see and type;
 // it is freed when a task is done, so new tasks reuse the lowest free number.
-const COLUMNS = "id, num, title, category, deadline, parent_id, done, priority, note, remind_spec, show_days";
+const COLUMNS = "id, num, title, category, deadline, parent_id, done, done_at, priority, note, remind_spec, show_days";
 
 // By internal id (used for parent links)
 export async function getTask(env, id) {
@@ -19,25 +19,92 @@ export async function listOpen(env) {
   return results;
 }
 
-// Inserts a task and gives it the lowest number not used by any open task. Returns { id, num }.
+// SQL expression: the lowest number not used by any open task
+const NEXT_NUM_SQL = `(
+  SELECT CASE
+    WHEN NOT EXISTS (SELECT 1 FROM tasks WHERE done = 0 AND num = 1) THEN 1
+    ELSE (SELECT MIN(a.num) + 1 FROM tasks a
+          WHERE a.done = 0
+            AND NOT EXISTS (SELECT 1 FROM tasks b WHERE b.done = 0 AND b.num = a.num + 1))
+  END
+)`;
+
+// Inserts a task and gives it the lowest free number. Returns { id, num }.
 export async function insertTask(env, f) {
   const res = await env.DB
     .prepare(
       `INSERT INTO tasks (title, category, deadline, parent_id, note, remind_spec, show_days, priority, num)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, (
-         SELECT CASE
-           WHEN NOT EXISTS (SELECT 1 FROM tasks WHERE done = 0 AND num = 1) THEN 1
-           ELSE (SELECT MIN(a.num) + 1 FROM tasks a
-                 WHERE a.done = 0
-                   AND NOT EXISTS (SELECT 1 FROM tasks b WHERE b.done = 0 AND b.num = a.num + 1))
-         END
-       ))`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${NEXT_NUM_SQL})`
     )
     .bind(f.title, f.category, f.deadline, f.parentId, f.note, f.remindSpec, f.showDays, f.priority)
     .run();
   const id = res.meta.last_row_id;
   const row = await env.DB.prepare("SELECT num FROM tasks WHERE id = ?").bind(id).first();
   return { id, num: row.num };
+}
+
+// Finished items you can still /undo, newest first: main/standalone tasks, plus
+// finished sub-tasks whose main item is still open. (Sub-tasks closed along with a
+// finished main item come back with it.)
+export async function recentFinished(env, limit = 10) {
+  const { results } = await env.DB
+    .prepare(
+      `SELECT ${COLUMNS} FROM tasks
+       WHERE done = 1 AND (parent_id IS NULL OR parent_id IN (SELECT id FROM tasks WHERE done = 0))
+       ORDER BY done_at DESC, id DESC
+       LIMIT ?`
+    )
+    .bind(limit)
+    .all();
+  return results;
+}
+
+// Sub-tasks that were closed in the same moment as their main item
+export async function batchClosedSubs(env, parent) {
+  if (!parent.done_at) return [];
+  const { results } = await env.DB
+    .prepare(`SELECT ${COLUMNS} FROM tasks WHERE parent_id = ? AND done = 1 AND done_at = ? ORDER BY id`)
+    .bind(parent.id, parent.done_at)
+    .all();
+  return results;
+}
+
+// Reopens a finished task with the lowest free number. Returns the refreshed row.
+export async function reopenTask(env, id) {
+  await env.DB
+    .prepare(`UPDATE tasks SET done = 0, done_at = NULL, num = ${NEXT_NUM_SQL} WHERE id = ?`)
+    .bind(id)
+    .run();
+  return getTask(env, id);
+}
+
+// Keeps the most recently finished main/standalone items (the buffer) and deletes the rest,
+// together with their sub-tasks and reminders. Finished sub-tasks of an OPEN main item are
+// kept, because they feed its "2/5 done" count. Returns how many items were deleted.
+export async function purgeFinished(env, keep = FINISHED_BUFFER) {
+  const { results } = await env.DB
+    .prepare(
+      "SELECT id FROM tasks WHERE done = 1 AND parent_id IS NULL ORDER BY done_at DESC, id DESC LIMIT -1 OFFSET ?"
+    )
+    .bind(keep)
+    .all();
+  const ids = results.map((r) => Number(r.id));
+  // ids come straight from the database (integers), so inlining them is safe
+  for (let i = 0; i < ids.length; i += 100) {
+    const list = ids.slice(i, i + 100).join(",");
+    await env.DB.batch([
+      env.DB.prepare(
+        `DELETE FROM reminders WHERE task_id IN (SELECT id FROM tasks WHERE id IN (${list}) OR parent_id IN (${list}))`
+      ),
+      env.DB.prepare(`DELETE FROM tasks WHERE id IN (${list}) OR parent_id IN (${list})`),
+    ]);
+  }
+  // Safety sweep for anything left dangling
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM tasks WHERE done = 1 AND parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM tasks)"),
+    env.DB.prepare("DELETE FROM reminders WHERE task_id NOT IN (SELECT id FROM tasks)"),
+  ]);
+  return ids.length;
 }
 
 // internal parent id -> { total, done } across all of its sub-tasks (open and finished)

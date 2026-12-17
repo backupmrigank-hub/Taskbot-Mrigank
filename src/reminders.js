@@ -8,6 +8,7 @@ import {
   MAX_TASKS_PER_RUN,
   UNIT_MS,
 } from "./config.js";
+import { sortTasks } from "./tasks.js";
 import { formatDuration, formatIST } from "./time.js";
 import { openDMChannel, sendMessage } from "./discord.js";
 
@@ -98,43 +99,83 @@ export async function saveReminders(env, taskId, times) {
   await env.DB.batch(stmts);
 }
 
-// Runs every minute from the Cron Trigger
+const mark = (t) => (t.priority === "high" ? `${HIGH_MARK} ` : "");
+const label = (t) =>
+  `${mark(t)}**${t.title}**${t.parent_title ? ` (${t.parent_title})` : ""} — ${CATEGORIES[t.category] ?? t.category}`;
+
+function dueText(t) {
+  const diff = new Date(t.deadline).getTime() - Date.now();
+  return diff >= 0 ? `due in ${formatDuration(diff)}` : `overdue by ${formatDuration(diff)}`;
+}
+
+// Tasks whose reminders go out at the same moment -> one or more message texts.
+// One task gets the roomy layout; several are listed together (split if too long for Discord).
+export function buildReminderMessages(tasks) {
+  if (tasks.length === 1) {
+    const t = tasks[0];
+    let text = `⏰ ${label(t)}\n\nDue ${formatIST(t.deadline)} IST — ${dueText(t)}`;
+    if (t.note) text += `\n\n📝 ${t.note.slice(0, 500)}`;
+    text += `\n\nFinished? \`/done id:${t.num}\``;
+    return [text];
+  }
+  const blocks = tasks.map((t) => {
+    let b = `${label(t)}\nDue ${formatIST(t.deadline)} IST — ${dueText(t)} · \`/done id:${t.num}\``;
+    if (t.note) b += `\n📝 ${t.note.slice(0, 200)}`;
+    return b;
+  });
+  const messages = [];
+  let cur = `⏰ **${tasks.length} reminders**`;
+  for (const b of blocks) {
+    if (`${cur}\n\n${b}`.length > 1900) {
+      messages.push(cur);
+      cur = "⏰ **Reminders (continued)**";
+    }
+    cur += `\n\n${b}`;
+  }
+  messages.push(cur);
+  return messages;
+}
+
+// Runs every minute from the Cron Trigger.
+// Reminders due in the same minute go out together as ONE message (the morning digest is
+// always its own, separate message). Sent reminders are deleted, so the table never grows.
 export async function sendDueReminders(env) {
   const nowIso = new Date().toISOString();
   const { results } = await env.DB
     .prepare(
-      `SELECT r.task_id, t.num, t.title, t.category, t.deadline, t.priority, t.note, p.title AS parent_title
+      `SELECT r.task_id, MAX(r.remind_at) AS remind_at,
+              t.num, t.title, t.category, t.deadline, t.priority, t.note, p.title AS parent_title
        FROM reminders r
        JOIN tasks t ON t.id = r.task_id
        LEFT JOIN tasks p ON p.id = t.parent_id
        WHERE r.sent = 0 AND r.remind_at <= ? AND t.done = 0
        GROUP BY r.task_id
-       ORDER BY MIN(r.remind_at)
+       ORDER BY MAX(r.remind_at)
        LIMIT ?`
     )
     .bind(nowIso, MAX_TASKS_PER_RUN)
     .all();
   if (!results.length) return;
 
-  const dmChannelId = await openDMChannel(env);
+  // Same minute = same moment. (If the bot fell behind, a task's older missed reminders
+  // collapse into its latest one.)
+  const groups = new Map();
   for (const t of results) {
-    const diff = new Date(t.deadline).getTime() - Date.now();
-    const rel = diff >= 0 ? `due in ${formatDuration(diff)}` : `overdue by ${formatDuration(diff)}`;
-    const parent = t.parent_title ? ` (${t.parent_title})` : "";
-    let text =
-      `⏰ ${t.priority === "high" ? `${HIGH_MARK} ` : ""}**${t.title}**${parent} — ${CATEGORIES[t.category] ?? t.category}\n\n` +
-      `Due ${formatIST(t.deadline)} IST — ${rel}`;
-    if (t.note) text += `\n\n📝 ${t.note.slice(0, 500)}`;
-    text += `\n\nFinished? \`/done id:${t.num}\``;
+    const key = t.remind_at.slice(0, 16); // "YYYY-MM-DDTHH:MM"
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(t);
+  }
+
+  const dmChannelId = await openDMChannel(env);
+  for (const tasks of groups.values()) {
     try {
-      await sendMessage(env, dmChannelId, { content: text });
-      // One message per task, even if several of its reminders were due: mark them all sent
-      await env.DB
-        .prepare("UPDATE reminders SET sent = 1 WHERE task_id = ? AND sent = 0 AND remind_at <= ?")
-        .bind(t.task_id, nowIso)
-        .run();
+      for (const text of buildReminderMessages(sortTasks(tasks))) {
+        await sendMessage(env, dmChannelId, { content: text });
+      }
+      const ids = tasks.map((t) => Number(t.task_id)).join(","); // integers from the database
+      await env.DB.prepare(`DELETE FROM reminders WHERE task_id IN (${ids}) AND remind_at <= ?`).bind(nowIso).run();
     } catch (e) {
-      console.error(e.message); // stays unsent, retried next minute
+      console.error(e.message); // stays in the table, retried next minute
     }
   }
 }

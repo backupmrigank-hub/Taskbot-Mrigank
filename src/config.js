@@ -20,7 +20,7 @@ export const FALLBACK_SHOW_DAYS = 3;
 // Reminders used when /add has a deadline but no `remind`
 export const DEFAULT_REMIND = "daily:3d, 6h, 3h, 30m";
 export const DAILY_REMINDER_HOUR = 9; // IST hour for "daily:" reminders (override with @H)
-export const MAX_TASKS_PER_RUN = 8; // tasks reminded per minute-tick
+export const MAX_TASKS_PER_RUN = 25; // tasks reminded per minute-tick
 
 // Morning digest
 export const DIGEST_DEFAULT_TIME = "09:00"; // IST, 24-hour
@@ -36,3 +36,6 @@ export const MESSAGE_EMBED_CHARS_MAX = 5600;
 // Recurring reminders ("every:30m")
 export const EVERY_MIN_MINUTES = 5; // shortest allowed gap between repeats
 export const MAX_REMINDERS_PER_TASK = 300; // safety cap per task
+
+// Finished items kept before older ones are deleted for good (/undo works on these)
+export const FINISHED_BUFFER = 2;
