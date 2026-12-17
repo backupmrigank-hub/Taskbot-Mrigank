@@ -2,7 +2,7 @@
 // turns the sentence into options for the existing commands, which then run as usual.
 import { InteractionResponseType } from "discord-interactions";
 import { CATEGORIES } from "../config.js";
-import { getOpenByNum, listNotes, listOpen } from "../tasks.js";
+import { clearedNotes, getOpenByNum, getTask, listNotes, listOpen, recentClears, recentFinished } from "../tasks.js";
 import { addDaysKey, dateKeyLabel, dayDiffIST, formatIST, istNowParts, pad2, parseDeadlineIST, parseShift } from "../time.js";
 import { reply } from "../discord.js";
 import { add, sub } from "./add.js";
@@ -15,6 +15,8 @@ const MAX_ACTIONS = 8;
 // /done permanently deletes all but the last 2 finished items, so never finish more than
 // that from one message: a misread would otherwise be impossible to /undo.
 const MAX_DONE = 2;
+// Finished tasks are shown to the model as #901, #902, ... so it can refer to them
+const FINISHED_REF = 900;
 
 const TARGETS = { add, sub, todo, today, done, undo, edit, delay, note, notes, priority, digest };
 // The only options the AI is allowed to pass to each command
@@ -24,11 +26,11 @@ const ALLOWED = {
   todo: ["view", "id"],
   today: [],
   done: ["id"],
-  undo: ["which"],
+  undo: ["which", "id"],
   edit: ["id", "title", "category", "deadline", "remind", "priority", "show", "note"],
   delay: ["id", "to", "by", "remind", "show"],
   note: ["id", "text"],
-  notes: ["clear", "undo"],
+  notes: ["clear", "undo", "restore"],
   priority: ["id", "level"],
   digest: ["time"],
 };
@@ -46,7 +48,7 @@ const SCHEMA = {
           command: { type: "string", enum: Object.keys(TARGETS) },
           title: str, category: str, deadline: str, remind: str, priority: str,
           note: str, show: str, parent: int, id: int, which: int, view: str,
-          to: str, by: str, text: str, clear: str, undo: int, level: str, time: str,
+          to: str, by: str, text: str, clear: str, undo: int, restore: int, level: str, time: str,
         },
         required: ["command"],
       },
@@ -56,7 +58,11 @@ const SCHEMA = {
   required: ["actions"],
 };
 
-function systemPrompt(open, savedNotes, now) {
+function systemPrompt({ open, finished, savedNotes, cleared }, now) {
+  const finishedList = finished.length
+    ? finished.map((t, i) => `#${FINISHED_REF + i + 1} ${t.title}`).join("\n")
+    : "(none)";
+  const clearedList = cleared.length ? cleared.map((n) => `#${n.id} ${n.text.slice(0, 200)}`).join("\n") : "(none)";
   const noteList = savedNotes.length ? savedNotes.map((n) => `#${n.id} ${n.text.slice(0, 200)}`).join("\n") : "(none)";
   const { h, min, dateKey } = istNowParts(now);
   const days = Array.from({ length: 15 }, (_, i) => {
@@ -77,6 +83,12 @@ ${days}
 Open tasks:
 ${tasks}
 
+Recently finished tasks (not open, but can be brought back with undo):
+${finishedList}
+
+Recently cleared notes (can be brought back):
+${clearedList}
+
 Saved notes (separate from tasks, with their own numbers):
 ${noteList}
 
@@ -84,11 +96,11 @@ Commands:
 - add: title, category, and optionally deadline, remind, priority, note, show
 - sub: a sub-task. parent (number of the main task; use 0 for the task added earlier in this same message), title, and optionally deadline, remind, priority, note, show
 - done: id
-- undo: with no fields, reverses the last thing: a finished task or cleared notes. which = 1 only if the message explicitly says a TASK, 2 for the task finished before that
+- undo: reopens a finished task. If the message names or describes the task, set id to its number (901, 902, ...) from the recently finished list. With no fields at all ("undo that"), it reverses the last thing: a finished task or cleared notes. which = 1 for "the last task I finished", 2 for the one before. To bring back a task AND change it, do the undo first and use the same 9xx number as id in the later action
 - edit: id, plus only the fields to change: title, category, deadline, remind, priority, show, note. Use for renaming, changing category, setting a new exact deadline, changing reminders, or replacing a note. deadline "none" removes the deadline, note "none" clears the note, remind "none" turns reminders off
 - delay: id, plus to (new deadline) OR by (relative shift like 2d, -1d, 3h, -30m). Can also change remind or show
 - note: text, and optionally id. WITHOUT id it is a standalone note that stays in the digest until cleared ("take a note ...", "note down ..."). WITH id it is added to that task, only when the message says it is about one of the open tasks
-- notes: show the saved notes. To delete some, add clear: the note number(s) from the saved notes list, e.g. "3" or "3,5", in ONE action. clear "all" only if the message explicitly says all notes. If it's unclear which note, ask in "question". To bring back cleared notes, add undo: 1 (last clear) or 2 (the one before)
+- notes: show the saved notes. To delete some, add clear: the note number(s) from the saved notes list, e.g. "3" or "3,5", in ONE action. clear "all" only if the message explicitly says all notes. If it's unclear which note, ask in "question". To bring back cleared notes: restore: the note's number from the recently cleared list if the message says which one, otherwise undo: 1 (last clear) or 2 (the one before)
 - priority: id, level (normal or high)
 - todo: show the list. Optional view ("expanded") or id
 - today: show today's digest
@@ -112,6 +124,9 @@ Examples:
 "undo that" -> {"actions":[{"command":"undo"}]}
 "reopen the last task I finished" -> {"actions":[{"command":"undo","which":1}]}
 "bring back the note I deleted" -> {"actions":[{"command":"notes","undo":1}]}
+The next examples also assume a recently finished task "#901 Finance essay".
+"mark the quiz as done, bring back the finance essay" -> {"actions":[{"command":"undo","id":901},{"command":"done","id":41}]}
+"reopen finance essay and make it urgent" -> {"actions":[{"command":"undo","id":901},{"command":"priority","id":901,"level":"high"}]}
 "bring back the one I finished before that" -> {"actions":[{"command":"undo","which":2}]}
 The next examples assume an open task "#41 Marketing quiz". Always take the real number from the open tasks list.
 "show the marketing quiz on my digest from today itself" -> {"actions":[{"command":"edit","id":41,"show":"today"}]}
@@ -141,7 +156,7 @@ Rules:
 - Only include a field if the message gives it or clearly implies it. Never invent a deadline, reminder or note. Leave remind out unless reminders are mentioned.
 - title is short and clean, without the date or filler words.
 - One action per thing to do; a message can contain several.
-- For done, edit, delay, priority, and notes that are about a task: match the task by meaning to the open tasks above and use its number. If no task matches, or more than one could, return "actions": [] and put a short clarifying question in "question". Never guess which task.
+- For done, edit, delay, priority, and notes that are about a task: match the task by meaning to the open tasks above and use its number. If no task matches, or more than one could, don't guess: leave that action out and put a short clarifying question in "question". Still return the actions for the parts of the message that are clear.
 - To remind about something at a specific clock time with no other deadline, make that time the deadline and set remind to 0m.`;
 }
 
@@ -221,7 +236,7 @@ function cleanOpts(action) {
   for (const key of ALLOWED[action.command]) {
     let v = action[key];
     if (v === undefined || v === null || v === "") continue;
-    if (key === "id" || key === "parent" || key === "which" || key === "undo") {
+    if (key === "id" || key === "parent" || key === "which" || key === "undo" || key === "restore") {
       v = Number(v);
       if (!Number.isInteger(v)) continue;
     } else {
@@ -259,10 +274,16 @@ function readJSON(raw) {
 }
 
 async function understand(env, text) {
-  const open = await listOpen(env);
-  const savedNotes = await listNotes(env);
+  // What exists *before* anything runs. Every number the model returns refers to this.
+  const snapshot = {
+    open: await listOpen(env),
+    finished: await recentFinished(env, 10),
+    savedNotes: await listNotes(env),
+    cleared: await clearedNotes(env),
+    clears: await recentClears(env),
+  };
   const messages = [
-    { role: "system", content: systemPrompt(open, savedNotes, new Date()) },
+    { role: "system", content: systemPrompt(snapshot, new Date()) },
     { role: "user", content: text },
   ];
   // First try with JSON mode; if that errors or comes back empty, try once more without it.
@@ -277,8 +298,8 @@ async function understand(env, text) {
       if (parsed?.command) parsed = { actions: [parsed] }; // a single action without the wrapper
       if (Array.isArray(parsed?.actions) && (parsed.actions.length || parsed.question)) {
         const problems = parsed.actions.map(problemWith).filter(Boolean);
-        if (!problems.length) return parsed;
-        incomplete = parsed;
+        if (!problems.length) return { ...parsed, snapshot };
+        incomplete = { ...parsed, snapshot };
         messages.push(
           { role: "assistant", content: JSON.stringify(parsed) },
           { role: "user", content: `That answer is incomplete: ${problems.join("; ")}. Send the full corrected JSON for my original message. If I really didn't give the information, return "actions": [] and ask me for it in "question".` }
@@ -294,18 +315,56 @@ async function understand(env, text) {
   throw new Error(seen.map((x, i) => `try ${i + 1}: ${x}`).join(" | "));
 }
 
+const isRestore = (a) => a.command === "undo" || (a.command === "notes" && (a.undo || a.restore));
+
+// Task numbers are reused and "the last finished task" changes as actions run, so work out
+// which actual task or clear each action means *before* running any of them.
+function pin(action, snap) {
+  const a = { ...action };
+  const finishedAt = (n) => snap.finished[Number(n) - FINISHED_REF - 1];
+  if (a.command === "undo") {
+    const which = Number(a.which);
+    const target = a.id != null ? finishedAt(a.id) : [1, 2].includes(which) ? snap.finished[which - 1] : null;
+    if (target) a.taskId = target.id;
+    else if (a.id != null || [1, 2].includes(which)) a.problem = "⚠️ I couldn't find that in your recently finished tasks. Only the last 2 are kept.";
+  } else if (a.command === "notes") {
+    let batch;
+    if (a.restore != null) batch = snap.cleared.find((n) => n.id === Number(a.restore))?.batch;
+    else if ([1, 2].includes(Number(a.undo))) batch = snap.clears[Number(a.undo) - 1]?.batch;
+    if (batch) a.batch = batch;
+    else if (a.restore != null || a.undo) a.problem = "⚠️ I couldn't find that in your recently cleared notes. Only the last 2 clears are kept.";
+  } else {
+    const key = a.command === "sub" ? "parent" : "id";
+    if (a[key] != null && a.command !== "add") {
+      const target = snap.open.find((t) => t.num === Number(a[key])) ?? finishedAt(a[key]);
+      if (target) a.pinned = { key, id: target.id, title: target.title };
+    }
+  }
+  return a;
+}
+
 async function runAction(c, action, lastAdded) {
+  if (action.problem) return { content: action.problem };
   const cmd = TARGETS[action.command];
   if (!cmd) return { content: `⚠️ I don't know how to do "${action.command}".` };
   const opts = cleanOpts(action);
+  if (action.taskId !== undefined) opts.task_id = action.taskId;
+  if (action.batch !== undefined) opts.batch = action.batch;
+  if (action.pinned) {
+    // Look up the task's number as it is now
+    const task = await getTask(c.env, action.pinned.id);
+    if (!task || task.done) return { content: `⚠️ **${action.pinned.title}** is finished, so I didn't run \`/${action.command}\` on it. Bring it back first.` };
+    opts[action.pinned.key] = task.num;
+  }
 
   if (action.command === "notes" && opts.clear !== undefined) {
     // Don't trust the model alone with deleting notes: the message itself has to ask for it
     const said = c.opts.text.toLowerCase();
-    if (!/\bnotes?\b/.test(said) || /\btasks?\b/.test(said)) {
+    if (!/\bnotes?\b/.test(said)) {
       return { content: "⚠️ That looked like it would clear notes, but I wasn't sure you meant to, so I didn't. Try `/t clear the ... note` or `/notes clear:3`." };
     }
-    if (opts.clear.trim().toLowerCase() === "all" && !/\b(all|every|everything)\b/.test(said)) {
+    const saysAllNotes = /\b(all|every)( of)?( the| my)*( saved)? notes?\b|\bnotes?,? all\b|\beverything in( my)? notes\b/.test(said);
+    if (opts.clear.trim().toLowerCase() === "all" && !saysAllNotes) {
       return { content: "⚠️ I didn't clear anything. If you want every note gone, say `/t clear all my notes`." };
     }
   }
@@ -359,7 +418,10 @@ async function work(c) {
   let lastAdded = null;
   let dones = 0;
   let clears = 0;
-  for (const action of parsed.actions.slice(0, MAX_ACTIONS)) {
+  // Restores run first, so a "done" in the same message can't push the wanted task out of the undo buffer
+  const planned = parsed.actions.slice(0, MAX_ACTIONS).map((a) => pin(a, parsed.snapshot));
+  planned.sort((a, b) => isRestore(b) - isRestore(a));
+  for (const action of planned) {
     if (action.command === "done" && ++dones > MAX_DONE) {
       texts.push(`⚠️ Left #${action.id} open. I only finish ${MAX_DONE} tasks per message, because only the last ${MAX_DONE} can be undone. Send it again if you meant it.`);
       continue;
@@ -383,7 +445,8 @@ async function work(c) {
     if (data.embeds) embeds.push(data.embeds);
   }
   if (parsed.actions.length > MAX_ACTIONS) texts.push(`⚠️ I only did the first ${MAX_ACTIONS}. Send the rest separately.`);
-  if (!texts.length && !embeds.length) texts.push(parsed.question || "🤔 I couldn't find anything to do in that. Could you rephrase it?");
+  if (parsed.question) texts.push(`🤔 ${parsed.question}`);
+  if (!texts.length && !embeds.length) texts.push("🤔 I couldn't find anything to do in that. Could you rephrase it?");
 
   // Discord caps a message at 2000 characters, so split long replies
   const messages = [];

@@ -97,12 +97,13 @@ export const undo = {
   async run({ opts, env }) {
     const which = opts.which ?? 1;
     const list = await recentFinished(env, 10);
-    if (opts.which === undefined) {
+    if (opts.which === undefined && opts.task_id === undefined) {
       // Plain /undo reverses whichever happened last: finishing a task or clearing notes
       const [clear] = await recentClears(env);
       if (clear && (!list[0] || clear.cleared_at > (list[0].done_at ?? ""))) return restoredReply(env, clear);
     }
-    const t = list[which - 1];
+    // task_id is internal: /t uses it to reopen one specific task
+    const t = opts.task_id !== undefined ? list.find((x) => x.id === opts.task_id) : list[which - 1];
     if (!t) return reply("Nothing to undo — only the 2 most recently finished items are kept.");
 
     const subs = t.parent_id ? [] : await batchClosedSubs(env, t); // look these up before reopening
@@ -430,6 +431,9 @@ export const notes = {
 
   async run(c) {
     const { opts, env } = c;
+    // batch is internal: /t uses it to restore the clear that holds a specific note
+    if (opts.batch !== undefined) return restoredReply(env, { batch: opts.batch });
+
     if (opts.undo !== undefined) {
       if (opts.clear !== undefined) return reply("⚠️ Use either `clear` or `undo`, not both.");
       const clear = (await recentClears(env))[opts.undo - 1];
