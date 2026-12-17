@@ -53,7 +53,7 @@ export async function buildDigest(env, mode = "morning", now = new Date()) {
   const line = (t, kind) => {
     const parent = t.parent_id ? byId.get(t.parent_id) : null;
     const icon = (CATEGORIES[t.category] ?? "📌").split(" ")[0];
-    let s = `${icon} ${t.id}) ${t.priority === "high" ? `${HIGH_MARK} ` : ""}${t.title}${parent ? ` (${parent.title})` : ""}`;
+    let s = `${icon} ${t.num}) ${t.priority === "high" ? `${HIGH_MARK} ` : ""}${t.title}${parent ? ` (${parent.title})` : ""}`;
     if (kind === "today") s += ` — ${formatISTTime(t.deadline)}`;
     if (kind === "soon") s += ` — ${t._diff === 1 ? "tomorrow" : `in ${t._diff} days`} · ${formatIST(t.deadline)}`;
     if (kind === "overdue") s += ` — ${plural(-t._diff, "day")} overdue · ${formatIST(t.deadline)}`;

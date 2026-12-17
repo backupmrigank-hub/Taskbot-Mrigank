@@ -32,3 +32,7 @@ export const COLORS = { digest: 0xf5a623, list: 0x5865f2, expanded: 0x2ecc71 };
 // Discord embed limits (kept safely under the real ones)
 export const EMBED_DESC_MAX = 3800;
 export const MESSAGE_EMBED_CHARS_MAX = 5600;
+
+// Recurring reminders ("every:30m")
+export const EVERY_MIN_MINUTES = 5; // shortest allowed gap between repeats
+export const MAX_REMINDERS_PER_TASK = 300; // safety cap per task

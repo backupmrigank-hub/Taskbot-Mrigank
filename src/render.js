@@ -15,10 +15,10 @@ function progressText(prog) {
 
 // ---- Default view: category, task, deadline ----
 function defaultTop(t, prog, subs) {
-  let out = `${t.id}) ${mark(t)}${t.title}${progressText(prog)}`;
+  let out = `${t.num}) ${mark(t)}${t.title}${progressText(prog)}`;
   if (t.deadline) out += ` — ${formatIST(t.deadline)}`;
   for (const s of sortTasks(subs)) {
-    out += `\n↳ ${s.id}) ${mark(s)}${s.title}`;
+    out += `\n↳ ${s.num}) ${mark(s)}${s.title}`;
     if (s.deadline) out += ` — ${formatIST(s.deadline)}`;
   }
   return out;
@@ -40,11 +40,11 @@ function detail(t, reminders) {
 }
 
 function expandedTop(t, prog, subs, reminders) {
-  let out = `**${t.id})** ${mark(t)}**${t.title}**${progressText(prog)}`;
+  let out = `**${t.num})** ${mark(t)}**${t.title}**${progressText(prog)}`;
   const d = detail(t, reminders);
   if (d) out += `\n${d}`;
   for (const s of sortTasks(subs)) {
-    out += `\n↳ **${s.id})** ${mark(s)}${s.title}`;
+    out += `\n↳ **${s.num})** ${mark(s)}${s.title}`;
     const sd = detail(s, reminders);
     if (sd) out += `\n${sd}`;
   }
@@ -143,4 +143,12 @@ export function packEmbeds(blocks, { title, color, footer } = {}) {
   }
   if (group.length) groups.push(group);
   return groups;
+}
+
+// "6 Dec, 9:00 AM · 7 Dec, 9:00 AM · …" — long recurring lists are shortened
+export function summarizeTimes(times) {
+  if (times.length <= 8) return times.map(formatIST).join(" · ");
+  const head = times.slice(0, 4).map(formatIST).join(" · ");
+  const tail = times.slice(-2).map(formatIST).join(" · ");
+  return `${head} · … · ${tail}`;
 }

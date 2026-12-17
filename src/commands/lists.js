@@ -32,7 +32,7 @@ export const todo = {
 
     let items = open;
     if (opts.id !== undefined) {
-      const t = open.find((x) => x.id === opts.id);
+      const t = open.find((x) => x.num === opts.id);
       if (!t) return reply(`Couldn't find an open task #${opts.id}.`);
       items = t.parent_id ? [{ ...t, parent_id: null }] : [t, ...open.filter((x) => x.parent_id === t.id)];
     }
