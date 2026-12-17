@@ -2,12 +2,12 @@
 // turns the sentence into options for the existing commands, which then run as usual.
 import { InteractionResponseType } from "discord-interactions";
 import { CATEGORIES } from "../config.js";
-import { getOpenByNum, listOpen } from "../tasks.js";
+import { getOpenByNum, listNotes, listOpen } from "../tasks.js";
 import { addDaysKey, dateKeyLabel, dayDiffIST, formatIST, istNowParts, pad2, parseDeadlineIST, parseShift } from "../time.js";
 import { reply } from "../discord.js";
 import { add, sub } from "./add.js";
 import { today, todo } from "./lists.js";
-import { delay, done, edit, note, priority, undo } from "./manage.js";
+import { delay, done, edit, note, notes, priority, undo } from "./manage.js";
 import { digest } from "./system.js";
 
 const MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
@@ -16,7 +16,7 @@ const MAX_ACTIONS = 8;
 // that from one message: a misread would otherwise be impossible to /undo.
 const MAX_DONE = 2;
 
-const TARGETS = { add, sub, todo, today, done, undo, edit, delay, note, priority, digest };
+const TARGETS = { add, sub, todo, today, done, undo, edit, delay, note, notes, priority, digest };
 // The only options the AI is allowed to pass to each command
 const ALLOWED = {
   add: ["title", "category", "deadline", "remind", "priority", "note", "show"],
@@ -28,6 +28,7 @@ const ALLOWED = {
   edit: ["id", "title", "category", "deadline", "remind", "priority", "show", "note"],
   delay: ["id", "to", "by", "remind", "show"],
   note: ["id", "text"],
+  notes: ["clear", "undo"],
   priority: ["id", "level"],
   digest: ["time"],
 };
@@ -45,7 +46,7 @@ const SCHEMA = {
           command: { type: "string", enum: Object.keys(TARGETS) },
           title: str, category: str, deadline: str, remind: str, priority: str,
           note: str, show: str, parent: int, id: int, which: int, view: str,
-          to: str, by: str, text: str, level: str, time: str,
+          to: str, by: str, text: str, clear: str, undo: int, level: str, time: str,
         },
         required: ["command"],
       },
@@ -55,7 +56,8 @@ const SCHEMA = {
   required: ["actions"],
 };
 
-function systemPrompt(open, now) {
+function systemPrompt(open, savedNotes, now) {
+  const noteList = savedNotes.length ? savedNotes.map((n) => `#${n.id} ${n.text.slice(0, 200)}`).join("\n") : "(none)";
   const { h, min, dateKey } = istNowParts(now);
   const days = Array.from({ length: 15 }, (_, i) => {
     const k = addDaysKey(dateKey, i);
@@ -75,14 +77,18 @@ ${days}
 Open tasks:
 ${tasks}
 
+Saved notes (separate from tasks, with their own numbers):
+${noteList}
+
 Commands:
 - add: title, category, and optionally deadline, remind, priority, note, show
 - sub: a sub-task. parent (number of the main task; use 0 for the task added earlier in this same message), title, and optionally deadline, remind, priority, note, show
 - done: id
-- undo: reopen a finished task. which = 1 for the most recently finished (default), 2 for the one before
+- undo: with no fields, reverses the last thing: a finished task or cleared notes. which = 1 only if the message explicitly says a TASK, 2 for the task finished before that
 - edit: id, plus only the fields to change: title, category, deadline, remind, priority, show, note. Use for renaming, changing category, setting a new exact deadline, changing reminders, or replacing a note. deadline "none" removes the deadline, note "none" clears the note, remind "none" turns reminders off
 - delay: id, plus to (new deadline) OR by (relative shift like 2d, -1d, 3h, -30m). Can also change remind or show
-- note: id, text (adds to the existing note)
+- note: text, and optionally id. WITHOUT id it is a standalone note that stays in the digest until cleared ("take a note ...", "note down ..."). WITH id it is added to that task, only when the message says it is about one of the open tasks
+- notes: show the saved notes. To delete some, add clear: the note number(s) from the saved notes list, e.g. "3" or "3,5", in ONE action. clear "all" only if the message explicitly says all notes. If it's unclear which note, ask in "question". To bring back cleared notes, add undo: 1 (last clear) or 2 (the one before)
 - priority: id, level (normal or high)
 - todo: show the list. Optional view ("expanded") or id
 - today: show today's digest
@@ -104,6 +110,8 @@ Examples:
 "club meeting tomorrow 4pm, important" -> {"actions":[{"command":"add","title":"Club meeting","category":"event","deadline":"${tomorrow} 16:00","priority":"high"}]}
 "buy a notebook" -> {"actions":[{"command":"add","title":"Buy a notebook","category":"academics"}]}
 "undo that" -> {"actions":[{"command":"undo"}]}
+"reopen the last task I finished" -> {"actions":[{"command":"undo","which":1}]}
+"bring back the note I deleted" -> {"actions":[{"command":"notes","undo":1}]}
 "bring back the one I finished before that" -> {"actions":[{"command":"undo","which":2}]}
 The next examples assume an open task "#41 Marketing quiz". Always take the real number from the open tasks list.
 "show the marketing quiz on my digest from today itself" -> {"actions":[{"command":"edit","id":41,"show":"today"}]}
@@ -116,19 +124,24 @@ The next examples assume an open task "#41 Marketing quiz". Always take the real
 "stop reminding me about the quiz" -> {"actions":[{"command":"edit","id":41,"remind":"none"}]}
 "push the quiz by a week" -> {"actions":[{"command":"delay","id":41,"by":"7d"}]}
 "done with the quiz" -> {"actions":[{"command":"done","id":41}]}
+"take a note: ask prof about the internship letter" -> {"actions":[{"command":"note","text":"ask prof about the internship letter"}]}
+"note down that I need to carry my ID card tomorrow" -> {"actions":[{"command":"note","text":"Carry my ID card"}]}
+"show my notes" -> {"actions":[{"command":"notes"}]}
+"clear note 3 and 5" -> {"actions":[{"command":"notes","clear":"3,5"}]}
+"clear all my notes" -> {"actions":[{"command":"notes","clear":"all"}]}
 "note on the quiz: chapters 3 to 5" -> {"actions":[{"command":"note","id":41,"text":"chapters 3 to 5"}]}
 "the quiz is urgent" -> {"actions":[{"command":"priority","id":41,"level":"high"}]}
 "add revise slides under the quiz" -> {"actions":[{"command":"sub","parent":41,"title":"Revise slides"}]}
 "show me everything about the quiz" -> {"actions":[{"command":"todo","id":41}]}
 "show my full list with reminders" -> {"actions":[{"command":"todo","view":"expanded"}]}
 "send tomorrow's digest at 7:30" -> {"actions":[{"command":"digest","time":"7:30"}]}
-A message that just names a thing to do, with or without a date, is an add.
+A message that just names a thing to do, with or without a date, is an add. But if it says "take a note" or "note down", it is a note, not an add.
 
 Rules:
 - Only include a field if the message gives it or clearly implies it. Never invent a deadline, reminder or note. Leave remind out unless reminders are mentioned.
 - title is short and clean, without the date or filler words.
 - One action per thing to do; a message can contain several.
-- For done, delay, note, priority: match the task by meaning to the open tasks above and use its number. If no task matches, or more than one could, return "actions": [] and put a short clarifying question in "question". Never guess which task.
+- For done, edit, delay, priority, and notes that are about a task: match the task by meaning to the open tasks above and use its number. If no task matches, or more than one could, return "actions": [] and put a short clarifying question in "question". Never guess which task.
 - To remind about something at a specific clock time with no other deadline, make that time the deadline and set remind to 0m.`;
 }
 
@@ -160,7 +173,7 @@ function problemWith(action) {
   if (!TARGETS[c]) return `"${c}" is not a command`;
   const o = cleanOpts(action);
   const has = (...keys) => keys.some((k) => o[k] !== undefined);
-  if (["done", "edit", "delay", "note", "priority"].includes(c) && !has("id")) return `${c} needs id`;
+  if (["done", "edit", "delay", "priority"].includes(c) && !has("id")) return `${c} needs id`;
   if (["add", "sub"].includes(c) && !has("title")) return `${c} needs title`;
   if (c === "sub" && !has("parent") && action.parent !== 0) return "sub needs parent";
   if (c === "note" && !has("text")) return "note needs text";
@@ -208,7 +221,7 @@ function cleanOpts(action) {
   for (const key of ALLOWED[action.command]) {
     let v = action[key];
     if (v === undefined || v === null || v === "") continue;
-    if (key === "id" || key === "parent" || key === "which") {
+    if (key === "id" || key === "parent" || key === "which" || key === "undo") {
       v = Number(v);
       if (!Number.isInteger(v)) continue;
     } else {
@@ -230,6 +243,7 @@ function cleanOpts(action) {
     if (opts.priority !== undefined && !["normal", "high"].includes(opts.priority)) delete opts.priority;
   }
   if (action.command === "undo" && ![1, 2].includes(opts.which)) delete opts.which;
+  if (action.command === "notes" && ![1, 2].includes(opts.undo)) delete opts.undo;
   return opts;
 }
 
@@ -246,8 +260,9 @@ function readJSON(raw) {
 
 async function understand(env, text) {
   const open = await listOpen(env);
+  const savedNotes = await listNotes(env);
   const messages = [
-    { role: "system", content: systemPrompt(open, new Date()) },
+    { role: "system", content: systemPrompt(open, savedNotes, new Date()) },
     { role: "user", content: text },
   ];
   // First try with JSON mode; if that errors or comes back empty, try once more without it.
@@ -283,6 +298,17 @@ async function runAction(c, action, lastAdded) {
   const cmd = TARGETS[action.command];
   if (!cmd) return { content: `⚠️ I don't know how to do "${action.command}".` };
   const opts = cleanOpts(action);
+
+  if (action.command === "notes" && opts.clear !== undefined) {
+    // Don't trust the model alone with deleting notes: the message itself has to ask for it
+    const said = c.opts.text.toLowerCase();
+    if (!/\bnotes?\b/.test(said) || /\btasks?\b/.test(said)) {
+      return { content: "⚠️ That looked like it would clear notes, but I wasn't sure you meant to, so I didn't. Try `/t clear the ... note` or `/notes clear:3`." };
+    }
+    if (opts.clear.trim().toLowerCase() === "all" && !/\b(all|every|everything)\b/.test(said)) {
+      return { content: "⚠️ I didn't clear anything. If you want every note gone, say `/t clear all my notes`." };
+    }
+  }
 
   if (action.command === "sub" && !opts.parent) {
     if (!lastAdded) return { content: `⚠️ I wasn't sure which task "${opts.title}" goes under.` };
@@ -332,9 +358,14 @@ async function work(c) {
   const embeds = [];
   let lastAdded = null;
   let dones = 0;
+  let clears = 0;
   for (const action of parsed.actions.slice(0, MAX_ACTIONS)) {
     if (action.command === "done" && ++dones > MAX_DONE) {
       texts.push(`⚠️ Left #${action.id} open. I only finish ${MAX_DONE} tasks per message, because only the last ${MAX_DONE} can be undone. Send it again if you meant it.`);
+      continue;
+    }
+    if (action.command === "notes" && action.clear && ++clears > MAX_DONE) {
+      texts.push(`⚠️ I only do ${MAX_DONE} separate clears per message, because only the last ${MAX_DONE} can be undone. Send the rest again.`);
       continue;
     }
     let data;

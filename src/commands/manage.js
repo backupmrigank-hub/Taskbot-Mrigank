@@ -1,9 +1,14 @@
-import { CATEGORIES, DEFAULT_REMIND, HIGH_MARK } from "../config.js";
-import { reply } from "../discord.js";
+import { CATEGORIES, COLORS, DEFAULT_REMIND, HIGH_MARK } from "../config.js";
+import { reply, replyEmbeds } from "../discord.js";
 import { planReminders, saveReminders } from "../reminders.js";
-import { summarizeTimes } from "../render.js";
+import { packEmbeds, summarizeTimes } from "../render.js";
 import {
+  addNote,
   batchClosedSubs,
+  clearNotes,
+  listNotes,
+  recentClears,
+  restoreNotes,
   getOpenByNum,
   getTask,
   purgeFinished,
@@ -65,15 +70,22 @@ export const done = {
   },
 };
 
+async function restoredReply(env, clear) {
+  const back = await restoreNotes(env, clear.batch);
+  const lines = back.map((n) => `#${n.id} ${n.text}`).join("\n");
+  const msg = `↩️ Restored ${back.length} note${back.length > 1 ? "s" : ""}:\n${lines}`;
+  return reply(msg.length <= 1800 ? msg : `↩️ Restored ${back.length} notes. See them with \`/notes\`.`);
+}
+
 export const undo = {
   definition: {
     name: "undo",
-    description: "Reopen a task you just finished",
+    description: "Undo your last finished task or cleared note",
     type: 1,
     options: [
       {
         name: "which",
-        description: "1 = most recently finished (default), 2 = the one before that",
+        description: "Tasks only: 1 = last finished task, 2 = the one before. Blank = last task or note",
         type: 4,
         required: false,
         min_value: 1,
@@ -85,6 +97,11 @@ export const undo = {
   async run({ opts, env }) {
     const which = opts.which ?? 1;
     const list = await recentFinished(env, 10);
+    if (opts.which === undefined) {
+      // Plain /undo reverses whichever happened last: finishing a task or clearing notes
+      const [clear] = await recentClears(env);
+      if (clear && (!list[0] || clear.cleared_at > (list[0].done_at ?? ""))) return restoredReply(env, clear);
+    }
     const t = list[which - 1];
     if (!t) return reply("Nothing to undo — only the 2 most recently finished items are kept.");
 
@@ -335,19 +352,30 @@ export const delay = {
 export const note = {
   definition: {
     name: "note",
-    description: "Add a note to a task (added below any existing note)",
+    description: "Take a note (stays in your digest until cleared), or add a note to a task",
     type: 1,
     options: [
-      { name: "id", description: "Task number from /todo", type: 4, required: true },
-      { name: "text", description: "The note", type: 3, required: true },
-      { name: "replace", description: "True = replace the whole note instead of adding to it", type: 5, required: false },
+      { name: "text", description: "The note", type: 3, required: true, max_length: 1500 },
+      { name: "id", description: "Task number from /todo (leave blank for a standalone note)", type: 4, required: false },
+      { name: "replace", description: "With id: replace the task's note instead of adding to it", type: 5, required: false },
     ],
   },
 
   async run({ opts, env }) {
+    const text = opts.text.trim();
+    if (!text) return reply("⚠️ The note can't be empty.");
+    if (opts.id === undefined && opts.replace === true) {
+      return reply("⚠️ `replace` is for a task's note, so it needs the task number in `id`. Nothing was saved.");
+    }
+    if (opts.id === undefined && text.length > 1500) return reply("⚠️ That note is over 1500 characters. Split it into two.");
+
+    if (opts.id === undefined) {
+      const id = await addNote(env, text);
+      return reply(`🗒️ Noted as #${id}. It'll stay in your digest until you clear it.\n\n${text}`);
+    }
+
     const t = await getOpenByNum(env, opts.id);
     if (!t) return reply(notFound(opts.id));
-    const text = opts.text.trim();
     const replacing = opts.replace === true || !t.note;
     const newNote = replacing ? text : `${t.note}\n${text}`;
     await env.DB.prepare("UPDATE tasks SET note = ? WHERE id = ?").bind(newNote, t.id).run();
@@ -385,6 +413,63 @@ export const priority = {
       opts.level === "high"
         ? `${HIGH_MARK} #${t.num} **${t.title}** is now high priority — it goes to the top of its section.`
         : `#${t.num} **${t.title}** is back to normal priority.`
+    );
+  },
+};
+
+export const notes = {
+  definition: {
+    name: "notes",
+    description: "See your notes, clear them, or undo a clear",
+    type: 1,
+    options: [
+      { name: "clear", description: "Note number(s) to clear, e.g. 3 or 3, 5 — or all", type: 3, required: false },
+      { name: "undo", description: "Bring back cleared notes: 1 = last clear, 2 = the one before", type: 4, required: false, min_value: 1, max_value: 2 },
+    ],
+  },
+
+  async run(c) {
+    const { opts, env } = c;
+    if (opts.undo !== undefined) {
+      if (opts.clear !== undefined) return reply("⚠️ Use either `clear` or `undo`, not both.");
+      const clear = (await recentClears(env))[opts.undo - 1];
+      if (!clear) return reply("Nothing to undo — only your last 2 note clears are kept.");
+      return restoredReply(env, clear);
+    }
+
+    const all = await listNotes(env);
+    if (!all.length) return reply("🗒️ You have no notes.");
+
+    if (opts.clear === undefined) {
+      const block = all.map((n) => `**#${n.id}** ${n.text}`).join("\n");
+      return replyEmbeds(
+        c,
+        packEmbeds([block], { title: "🗒️ Notes", color: COLORS.list, footer: "Clear with /notes clear: 3 (or 3, 5 or all)" })
+      );
+    }
+
+    const want = opts.clear.trim().toLowerCase();
+    let gone = all;
+    if (want !== "all") {
+      const parts = want.replace(/#/g, "").split(/[\s,]+/).filter(Boolean);
+      if (!parts.length || !parts.every((x) => /^\d+$/.test(x))) {
+        return reply("⚠️ Tell me which note number(s), e.g. `3` or `3, 5`, or `all`. See them with `/notes`.");
+      }
+      const ids = new Set(parts.map(Number));
+      const missing = [...ids].filter((id) => !all.some((n) => n.id === id));
+      if (missing.length) return reply(`⚠️ There's no note #${missing.join(", #")}. Nothing was cleared. See them with \`/notes\`.`);
+      gone = all.filter((n) => ids.has(n.id));
+    }
+
+    await clearNotes(env, gone);
+    const block = gone.map((n) => `#${n.id} ${n.text}`).join("\n");
+    return replyEmbeds(
+      c,
+      packEmbeds([block], {
+        title: `🧹 Cleared ${gone.length} note${gone.length > 1 ? "s" : ""}`,
+        color: COLORS.list,
+        footer: "Changed your mind? /undo",
+      })
     );
   },
 };
