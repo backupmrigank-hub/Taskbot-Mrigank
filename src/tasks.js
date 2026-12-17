@@ -162,3 +162,67 @@ export async function setSetting(env, key, value) {
 export async function deleteSetting(env, key) {
   await env.DB.prepare("DELETE FROM settings WHERE key = ?").bind(key).run();
 }
+
+// ---- Standalone notes ----
+// They show in every digest until cleared. Clearing moves them to `cleared_notes`, which keeps
+// the last FINISHED_BUFFER clears for undo (notes cleared together count as one, and come back together).
+// Both tables create themselves on first use, so there's no SQL to run by hand.
+async function ensureNotes(env) {
+  await env.DB.batch([
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL)"),
+    env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS cleared_notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL, batch TEXT NOT NULL, cleared_at TEXT NOT NULL)"
+    ),
+  ]);
+}
+
+export async function addNote(env, text) {
+  await ensureNotes(env);
+  const res = await env.DB.prepare("INSERT INTO notes (text) VALUES (?)").bind(text).run();
+  return res.meta.last_row_id;
+}
+
+export async function listNotes(env) {
+  await ensureNotes(env);
+  const { results } = await env.DB.prepare("SELECT id, text FROM notes ORDER BY id").all();
+  return results;
+}
+
+// Moves notes into the undo buffer and drops clears older than the last FINISHED_BUFFER.
+// One D1 batch = one transaction, so a note is never deleted without being saved first.
+export async function clearNotes(env, notes) {
+  if (!notes.length) return;
+  await ensureNotes(env);
+  const ids = notes.map((n) => Number(n.id)).join(","); // integers from the database
+  await env.DB.batch([
+    env.DB
+      .prepare(`INSERT INTO cleared_notes (id, text, batch, cleared_at) SELECT id, text, ?, ? FROM notes WHERE id IN (${ids})`)
+      .bind(crypto.randomUUID(), new Date().toISOString()),
+    env.DB.prepare(`DELETE FROM notes WHERE id IN (${ids})`),
+    env.DB
+      .prepare(
+        `DELETE FROM cleared_notes WHERE batch NOT IN (
+           SELECT batch FROM cleared_notes GROUP BY batch ORDER BY MAX(cleared_at) DESC, MAX(rowid) DESC LIMIT ?)`
+      )
+      .bind(FINISHED_BUFFER),
+  ]);
+}
+
+// Undoable clears, newest first: [{ batch, cleared_at }]
+export async function recentClears(env) {
+  await ensureNotes(env);
+  const { results } = await env.DB
+    .prepare("SELECT batch, MAX(cleared_at) AS cleared_at FROM cleared_notes GROUP BY batch ORDER BY cleared_at DESC, MAX(rowid) DESC")
+    .all();
+  return results;
+}
+
+// Puts one clear's notes back, with their old numbers. Returns the restored notes.
+export async function restoreNotes(env, batch) {
+  const { results } = await env.DB.prepare("SELECT id, text FROM cleared_notes WHERE batch = ? ORDER BY id").bind(batch).all();
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO notes (id, text) SELECT id, text FROM cleared_notes WHERE batch = ?").bind(batch),
+    env.DB.prepare("DELETE FROM cleared_notes WHERE batch = ?").bind(batch),
+  ]);
+  return results;
+}

@@ -8,6 +8,7 @@ import {
 import {
   deleteSetting,
   getSetting,
+  listNotes,
   listOpen,
   setSetting,
   showDaysFor,
@@ -28,6 +29,15 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 // Builds the digest and returns it as messages of embeds (see packEmbeds).
 // mode "morning" = the 9 AM DM, "today" = the /today command.
 export async function buildDigest(env, mode = "morning", now = new Date()) {
+  // A problem with notes must never stop the task digest from going out
+  let notes = [];
+  let notesFailed = false;
+  try {
+    notes = await listNotes(env);
+  } catch (e) {
+    console.error("notes:", e.message);
+    notesFailed = true;
+  }
   const open = await listOpen(env);
   const byId = new Map(open.map((t) => [t.id, t]));
   const hasChildren = new Set(open.filter((t) => t.parent_id).map((t) => t.parent_id));
@@ -71,6 +81,10 @@ export async function buildDigest(env, mode = "morning", now = new Date()) {
   } else {
     blocks.push("Nothing on your plate today 🎉");
   }
+  if (notes.length) {
+    blocks.push(`**🗒️ Notes**\n${notes.map((n) => `• ${n.text.replace(/\n/g, "\n  ")} \`#${n.id}\``).join("\n")}\n_Clear with /notes_`);
+  }
+  if (notesFailed) blocks.push("_⚠️ Couldn't load your notes this time. Try /notes._");
   if (undated) blocks.push(`_📋 ${plural(undated, "undated task")} — see /todo_`);
 
   const dayLabel = dateKeyLabel(istNowParts(now).dateKey);
