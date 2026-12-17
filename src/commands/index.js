@@ -2,10 +2,10 @@
 // push to GitHub, then visit /register?key=YOUR_REGISTER_KEY once.
 import { add, sub } from "./add.js";
 import { today, todo } from "./lists.js";
-import { delay, done, note, priority } from "./manage.js";
+import { delay, done, edit, note, priority, undo } from "./manage.js";
 import { digest, ping } from "./system.js";
 
-const COMMANDS = [add, sub, todo, today, done, delay, note, priority, digest, ping];
+const COMMANDS = [add, sub, todo, today, done, undo, edit, delay, note, priority, digest, ping];
 
 export const DEFINITIONS = COMMANDS.map((c) => c.definition);
 export const HANDLERS = Object.fromEntries(COMMANDS.map((c) => [c.definition.name, c.run]));

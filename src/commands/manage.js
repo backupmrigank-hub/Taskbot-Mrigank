@@ -1,12 +1,21 @@
-import { DEFAULT_REMIND, HIGH_MARK } from "../config.js";
+import { CATEGORIES, DEFAULT_REMIND, HIGH_MARK } from "../config.js";
 import { reply } from "../discord.js";
 import { planReminders, saveReminders } from "../reminders.js";
 import { summarizeTimes } from "../render.js";
-import { getOpenByNum, getTask } from "../tasks.js";
+import {
+  batchClosedSubs,
+  getOpenByNum,
+  getTask,
+  purgeFinished,
+  recentFinished,
+  reopenTask,
+} from "../tasks.js";
 import { formatIST, parseDays, parseDeadlineIST, parseShift } from "../time.js";
 
 const BAD_DEADLINE = "⚠️ Couldn't read that deadline. Use DD-MM-YYYY HH:MM in IST, e.g. 20-12-2026 18:00";
 const notFound = (n) => `Couldn't find an open task #${n}.`;
+const remindersLine = (times) =>
+  `⏰ ${times.length} reminder${times.length > 1 ? "s" : ""} (IST):\n${summarizeTimes(times)}`;
 
 export const done = {
   definition: {
@@ -20,17 +29,21 @@ export const done = {
     const t = await getOpenByNum(env, opts.id);
     if (!t) return reply(notFound(opts.id));
 
-    // Finishing a task frees its number (num = NULL) so a new task can reuse it
-    await env.DB.prepare("UPDATE tasks SET done = 1, num = NULL WHERE id = ?").bind(t.id).run();
+    // Finishing a task frees its number (num = NULL) so a new task can reuse it.
+    // Sub-tasks closed along with a main item get the exact same timestamp, so /undo can bring them back together.
+    const now = new Date().toISOString();
+    await env.DB.prepare("UPDATE tasks SET done = 1, num = NULL, done_at = ? WHERE id = ?").bind(now, t.id).run();
     await env.DB.prepare("DELETE FROM reminders WHERE task_id = ? AND sent = 0").bind(t.id).run();
 
     let extra = "";
     if (!t.parent_id) {
-      // Finishing a main item also closes whatever is still open under it
       const subs = await env.DB.prepare("SELECT id FROM tasks WHERE parent_id = ? AND done = 0").bind(t.id).all();
       const n = subs.results.length;
       if (n) {
-        await env.DB.prepare("UPDATE tasks SET done = 1, num = NULL WHERE parent_id = ? AND done = 0").bind(t.id).run();
+        await env.DB
+          .prepare("UPDATE tasks SET done = 1, num = NULL, done_at = ? WHERE parent_id = ? AND done = 0")
+          .bind(now, t.id)
+          .run();
         await env.DB
           .prepare("DELETE FROM reminders WHERE sent = 0 AND task_id IN (SELECT id FROM tasks WHERE parent_id = ?)")
           .bind(t.id)
@@ -45,7 +58,204 @@ export const done = {
         .first();
       if (parent) extra = `\n\n↳ **${parent.title}**: ${p.done ?? 0}/${p.total} done`;
     }
-    return reply(`✔️ Marked #${t.num} **${t.title}** done.${extra}`);
+
+    await purgeFinished(env); // keep only the most recent finished items
+
+    return reply(`✔️ Marked #${t.num} **${t.title}** done.${extra}\n\n↩️ Changed your mind? \`/undo\``);
+  },
+};
+
+export const undo = {
+  definition: {
+    name: "undo",
+    description: "Reopen a task you just finished",
+    type: 1,
+    options: [
+      {
+        name: "which",
+        description: "1 = most recently finished (default), 2 = the one before that",
+        type: 4,
+        required: false,
+        min_value: 1,
+        max_value: 2,
+      },
+    ],
+  },
+
+  async run({ opts, env }) {
+    const which = opts.which ?? 1;
+    const list = await recentFinished(env, 10);
+    const t = list[which - 1];
+    if (!t) return reply("Nothing to undo — only the 2 most recently finished items are kept.");
+
+    const subs = t.parent_id ? [] : await batchClosedSubs(env, t); // look these up before reopening
+    const reopened = await reopenTask(env, t.id);
+    const reopenedSubs = [];
+    for (const s of subs) reopenedSubs.push(await reopenTask(env, s.id));
+
+    // Rebuild the reminders that were cancelled when it was finished (future ones only)
+    let times = [];
+    for (const r of [reopened, ...reopenedSubs]) {
+      if (!r.deadline) continue;
+      const plan = planReminders(r.remind_spec || DEFAULT_REMIND, r.deadline);
+      if (plan.problem) continue;
+      await saveReminders(env, r.id, plan.times);
+      if (r.id === reopened.id) times = plan.times;
+    }
+
+    let msg = `↩️ Reopened #${reopened.num} **${reopened.title}** (${CATEGORIES[reopened.category] ?? reopened.category})`;
+    if (reopened.parent_id) {
+      const parent = await getTask(env, reopened.parent_id);
+      if (parent) msg += `\n↳ sub-task of **${parent.title}** (#${parent.num})`;
+    }
+    if (reopenedSubs.length) {
+      msg += `\n\nAlso reopened ${reopenedSubs.length} sub-task${reopenedSubs.length > 1 ? "s" : ""}: ${reopenedSubs
+        .map((s) => `#${s.num}`)
+        .join(", ")}`;
+    }
+    if (times.length) msg += `\n\n${remindersLine(times)}`;
+    else if (reopened.deadline) msg += "\n\n🔕 No upcoming reminders.";
+    msg += "\n\nIt may have a different number than before — numbers are reused.";
+    return reply(msg);
+  },
+};
+
+export const edit = {
+  definition: {
+    name: "edit",
+    description: "Edit a task you've added (title, deadline, priority, ...)",
+    type: 1,
+    options: [
+      { name: "id", description: "Task number from /todo", type: 4, required: true },
+      { name: "title", description: "New title", type: 3, required: false },
+      {
+        name: "category",
+        description: "New category (main items only; sub-tasks follow their main item)",
+        type: 3,
+        required: false,
+        choices: Object.entries(CATEGORIES).map(([value, name]) => ({ name, value })),
+      },
+      { name: "deadline", description: "New deadline, IST: DD-MM-YYYY HH:MM (none = remove it)", type: 3, required: false },
+      { name: "remind", description: "New reminder schedule, e.g. daily:3d, every:30m (none = off)", type: 3, required: false },
+      {
+        name: "priority",
+        description: "Normal or high",
+        type: 3,
+        required: false,
+        choices: [
+          { name: "Normal", value: "normal" },
+          { name: "🔴 High", value: "high" },
+        ],
+      },
+      { name: "show", description: "Daily-list window in days, e.g. 7d (default = back to the category's)", type: 3, required: false },
+      { name: "note", description: "Replace the note (none = clear it)", type: 3, required: false },
+    ],
+  },
+
+  async run({ opts, env }) {
+    const t = await getOpenByNum(env, opts.id);
+    if (!t) return reply(notFound(opts.id));
+
+    const fields = ["title", "category", "deadline", "remind", "priority", "show", "note"];
+    if (!fields.some((f) => opts[f] !== undefined)) {
+      return reply("⚠️ Tell me what to change: `title`, `category`, `deadline`, `remind`, `priority`, `show` or `note`.");
+    }
+
+    const set = {}; // column -> new value
+    const changes = []; // lines for the confirmation
+
+    if (opts.title !== undefined) {
+      const v = opts.title.trim();
+      if (!v) return reply("⚠️ The title can't be empty.");
+      set.title = v;
+      changes.push(`Title: ${t.title} → ${v}`);
+    }
+    if (opts.category !== undefined) {
+      if (t.parent_id) return reply("⚠️ Sub-tasks follow their main item's category — edit the main item instead.");
+      if (opts.category !== t.category) {
+        set.category = opts.category;
+        changes.push(`Category: ${CATEGORIES[t.category] ?? t.category} → ${CATEGORIES[opts.category]}`);
+      }
+    }
+    if (opts.priority !== undefined && opts.priority !== t.priority) {
+      set.priority = opts.priority;
+      changes.push(`Priority: ${opts.priority === "high" ? `${HIGH_MARK} high` : "normal"}`);
+    }
+    if (opts.show !== undefined) {
+      const w = opts.show.trim().toLowerCase();
+      if (w === "default") {
+        set.show_days = null;
+        changes.push("Daily-list window: back to the category default");
+      } else {
+        const n = parseDays(w);
+        if (n === null) return reply("⚠️ Couldn't read `show`. Use a number of days like 7d, or `default`.");
+        set.show_days = n;
+        changes.push(`Daily-list window: ${n} days before the deadline`);
+      }
+    }
+    if (opts.note !== undefined) {
+      const v = opts.note.trim();
+      if (v.toLowerCase() === "none") {
+        set.note = null;
+        changes.push("Note cleared");
+      } else {
+        set.note = v;
+        changes.push(`Note replaced: ${v.slice(0, 200)}`);
+      }
+    }
+
+    // Deadline + reminders are linked: changing either rebuilds the reminders
+    let newDeadline = t.deadline;
+    if (opts.deadline !== undefined) {
+      const raw = opts.deadline.trim();
+      if (raw.toLowerCase() === "none") newDeadline = null;
+      else {
+        newDeadline = parseDeadlineIST(raw);
+        if (!newDeadline) return reply(BAD_DEADLINE);
+      }
+    }
+    const deadlineChanged = newDeadline !== t.deadline;
+    const remindGiven = opts.remind !== undefined;
+    const spec = (remindGiven ? opts.remind.trim() : t.remind_spec) || DEFAULT_REMIND;
+    if (remindGiven && !newDeadline && spec.toLowerCase() !== "none") {
+      return reply("⚠️ Reminders need a deadline. Set one with `deadline:` first.");
+    }
+    const rebuild = Boolean(newDeadline) && (deadlineChanged || remindGiven);
+    let plan = { times: [] };
+    if (rebuild) {
+      plan = planReminders(spec, newDeadline);
+      if (plan.problem) return reply(plan.problem);
+    }
+    if (deadlineChanged) {
+      set.deadline = newDeadline;
+      if (newDeadline && !remindGiven && !t.remind_spec) set.remind_spec = spec; // first deadline: remember the schedule
+      changes.push(
+        `Deadline: ${t.deadline ? `${formatIST(t.deadline)} IST` : "none"} → ${newDeadline ? `${formatIST(newDeadline)} IST` : "none"}`
+      );
+    }
+    if (remindGiven) {
+      set.remind_spec = spec;
+      changes.push(`Reminders: ${spec}`);
+    }
+
+    if (!changes.length) return reply(`Nothing to change — #${t.num} already looks like that.`);
+
+    const cols = Object.keys(set);
+    await env.DB
+      .prepare(`UPDATE tasks SET ${cols.map((c) => `${c} = ?`).join(", ")} WHERE id = ?`)
+      .bind(...cols.map((c) => set[c]), t.id)
+      .run();
+    if (set.category) {
+      await env.DB.prepare("UPDATE tasks SET category = ? WHERE parent_id = ?").bind(set.category, t.id).run();
+    }
+    if (rebuild) await saveReminders(env, t.id, plan.times);
+    else if (deadlineChanged && !newDeadline) await saveReminders(env, t.id, []); // deadline removed
+
+    let msg = `✏️ Edited #${t.num} **${set.title ?? t.title}**\n\n${changes.map((c) => `• ${c}`).join("\n")}`;
+    if (rebuild) {
+      msg += plan.times.length ? `\n\n${remindersLine(plan.times)}` : "\n\n🔕 No upcoming reminders.";
+    }
+    return reply(msg);
   },
 };
 
@@ -115,11 +325,8 @@ export const delay = {
     } else {
       msg = `🔧 Updated #${t.num} **${t.title}**`;
     }
-    if (times.length) {
-      msg += `\n\n⏰ ${times.length} reminder${times.length > 1 ? "s" : ""} (IST):\n${summarizeTimes(times)}`;
-    } else if (newDeadline) {
-      msg += "\n\n🔕 No upcoming reminders.";
-    }
+    if (times.length) msg += `\n\n${remindersLine(times)}`;
+    else if (newDeadline) msg += "\n\n🔕 No upcoming reminders.";
     if (opts.show !== undefined) msg += `\n\n👀 Shows in your daily list ${showDays} days before the deadline.`;
     return reply(msg);
   },
