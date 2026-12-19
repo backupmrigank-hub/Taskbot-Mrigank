@@ -12,7 +12,7 @@ import {
   HIGH_MARK,
   MAX_DAILY_ITEMS,
 } from "./config.js";
-import { getSetting, listOpen, showDaysFor, sortTasks } from "./tasks.js";
+import { deleteSetting, getSetting, listOpen, setSetting, showDaysFor, sortTasks } from "./tasks.js";
 import { dateKeyLabel, dayDiffIST, dayMinute, formatIST, formatISTTime, istDateKey, istDayKey } from "./time.js";
 import { packEmbeds } from "./render.js";
 import { openDMChannel, sendMessage } from "./discord.js";
@@ -111,23 +111,64 @@ async function loadItems(env, day, now) {
 
 export const allHandled = (items) => items.every((i) => i.status !== "pending");
 
-// "1,3" / "1-3" / "#2" / "all" -> { positions } | { missing } | { error }
-export function parsePositions(text, valid) {
+// What you typed after tick / cross / untick -> checklist positions.
+//   "1,3"  "1-3"  "#2"  "all"            position numbers
+//   "maybank"  "macro exam, stats"       words from an item's title (must match exactly one item)
+//   "1, maybank"                         both kinds mixed
+// Returns { positions } or { error } / { missing } / { noMatch } / { ambiguous, options }
+export function parsePositions(text, valid, items = []) {
   const want = String(text).trim().toLowerCase();
   if (want === "all") return { positions: [...valid].sort((a, b) => a - b) };
+  const hasWords = /[a-z]/.test(want);
+  const parts = (hasWords ? want.split(",") : want.replace(/#/g, "").split(/[\s,]+/)).map((x) => x.trim()).filter(Boolean);
   const out = new Set();
-  for (const raw of want.replace(/#/g, "").split(/[\s,]+/).filter(Boolean)) {
-    const m = raw.match(/^(\d+)(?:-(\d+))?$/);
-    if (!m) return { error: `"${raw}"` };
-    const a = Number(m[1]);
-    const b = m[2] === undefined ? a : Number(m[2]);
-    if (b < a || b - a > 100) return { error: `"${raw}"` };
-    for (let n = a; n <= b; n++) out.add(n);
+  for (const raw of parts) {
+    const m = raw.replace(/^#/, "").match(/^(\d+)(?:-(\d+))?$/);
+    if (m) {
+      const a = Number(m[1]);
+      const b = m[2] === undefined ? a : Number(m[2]);
+      if (b < a || b - a > 100) return { error: `"${raw}"` };
+      for (let n = a; n <= b; n++) out.add(n);
+      continue;
+    }
+    if (!hasWords) return { error: `"${raw}"` };
+    const hits = items.filter((i) => i.title.toLowerCase().includes(raw));
+    if (hits.length === 0) return { noMatch: raw };
+    if (hits.length > 1) return { ambiguous: raw, options: hits.map((i) => `${i.pos}) ${i.title}`) };
+    out.add(hits[0].pos);
   }
   if (!out.size) return { error: "nothing" };
   const missing = [...out].filter((n) => !valid.has(n));
   if (missing.length) return { missing };
   return { positions: [...out].sort((a, b) => a - b) };
+}
+
+// ---- "undo the last tick/cross" ----
+// /daily remembers what the last change replaced, so a plain /undo (or /t "undo that") can reverse it.
+export async function recordChange(env, day, before) {
+  await setSetting(env, "daily_last_change", JSON.stringify({ at: new Date().toISOString(), day, before }));
+}
+
+export async function lastChange(env) {
+  const raw = await getSetting(env, "daily_last_change");
+  try {
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+// Puts the items back as they were. Returns the restored entries, or null if that change belonged to
+// an earlier day (the 3 AM reset has already cleared it).
+export async function undoLastChange(env, change, now = new Date()) {
+  await deleteSetting(env, "daily_last_change");
+  if (change.day !== istDayKey(now)) return null;
+  await env.DB.batch(
+    change.before.map((b) =>
+      env.DB.prepare("UPDATE daily_items SET state = ? WHERE day = ? AND pos = ?").bind(b.state ?? null, change.day, b.pos)
+    )
+  );
+  return change.before;
 }
 
 // state: "tick", "cross" or null (back to untouched)
