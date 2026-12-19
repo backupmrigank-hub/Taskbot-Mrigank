@@ -2,11 +2,12 @@
 // turns the sentence into options for the existing commands, which then run as usual.
 import { InteractionResponseType } from "discord-interactions";
 import { CATEGORIES } from "../config.js";
+import { syncDaily } from "../daily.js";
 import { clearedNotes, getOpenByNum, getTask, listNotes, listOpen, recentClears, recentFinished } from "../tasks.js";
 import { addDaysKey, dateKeyLabel, dayDiffIST, formatIST, istNowParts, pad2, parseDeadlineIST, parseShift } from "../time.js";
 import { reply } from "../discord.js";
 import { add, sub } from "./add.js";
-import { today, todo } from "./lists.js";
+import { daily, today, todo } from "./lists.js";
 import { delay, done, edit, note, notes, priority, undo } from "./manage.js";
 import { digest } from "./system.js";
 
@@ -18,13 +19,14 @@ const MAX_DONE = 2;
 // Finished tasks are shown to the model as #901, #902, ... so it can refer to them
 const FINISHED_REF = 900;
 
-const TARGETS = { add, sub, todo, today, done, undo, edit, delay, note, notes, priority, digest };
+const TARGETS = { add, sub, todo, today, daily, done, undo, edit, delay, note, notes, priority, digest };
 // The only options the AI is allowed to pass to each command
 const ALLOWED = {
   add: ["title", "category", "deadline", "remind", "priority", "note", "show"],
   sub: ["parent", "title", "deadline", "remind", "priority", "note", "show"],
   todo: ["view", "id"],
   today: [],
+  daily: ["tick", "cross", "untick"],
   done: ["id"],
   undo: ["which", "id"],
   edit: ["id", "title", "category", "deadline", "remind", "priority", "show", "note"],
@@ -48,7 +50,7 @@ const SCHEMA = {
           command: { type: "string", enum: Object.keys(TARGETS) },
           title: str, category: str, deadline: str, remind: str, priority: str,
           note: str, show: str, parent: int, id: int, which: int, view: str,
-          to: str, by: str, text: str, clear: str, undo: int, restore: int, level: str, time: str,
+          to: str, by: str, text: str, clear: str, undo: int, restore: int, level: str, time: str, tick: str, cross: str, untick: str,
         },
         required: ["command"],
       },
@@ -58,13 +60,13 @@ const SCHEMA = {
   required: ["actions"],
 };
 
-function systemPrompt({ open, finished, savedNotes, cleared }, now) {
+function systemPrompt({ open, finished, savedNotes, cleared, checklist }, now) {
   const finishedList = finished.length
     ? finished.map((t, i) => `#${FINISHED_REF + i + 1} ${t.title}`).join("\n")
     : "(none)";
   const clearedList = cleared.length ? cleared.map((n) => `#${n.id} ${n.text.slice(0, 200)}`).join("\n") : "(none)";
   const noteList = savedNotes.length ? savedNotes.map((n) => `#${n.id} ${n.text.slice(0, 200)}`).join("\n") : "(none)";
-  const { h, min, dateKey } = istNowParts(now);
+  const { h, min, dayKey: dateKey } = istNowParts(now); // days change at 3 AM, so "today" is the 3 AM-to-3 AM day
   const days = Array.from({ length: 15 }, (_, i) => {
     const k = addDaysKey(dateKey, i);
     const [y, m, d] = k.split("-");
@@ -72,12 +74,18 @@ function systemPrompt({ open, finished, savedNotes, cleared }, now) {
   }).join("\n");
   const [ty, tm, td] = addDaysKey(dateKey, 1).split("-");
   const tomorrow = `${td}-${tm}-${ty}`;
+  const [dy, dm, dd] = addDaysKey(dateKey, 2).split("-");
+  const dayAfter = `${dd}-${dm}-${dy}`;
+  const stateWord = { done: " (finished)", tick: " (ticked)", cross: " (crossed)", moved: " (moved away)", pending: "" };
+  const checklistList = checklist.length
+    ? checklist.map((i) => `${i.pos}) ${i.title}${i.parent_title ? ` (${i.parent_title})` : ""}${stateWord[i.status] ?? ""}`).join("\n")
+    : "(empty)";
   const tasks = open.length
     ? open.map((t) => `#${t.num} ${t.title} [${t.category}]${t.deadline ? ` due ${formatIST(t.deadline)}` : ""}`).join("\n")
     : "(none)";
 
   return `You convert a message into commands for a personal to-do bot. Reply with JSON only.
-It is now ${pad2(h)}:${pad2(min)} IST. Calendar:
+It is now ${pad2(h)}:${pad2(min)} IST. Days change at 3 AM, so before 3 AM "today" is still the previous date. Calendar:
 ${days}
 
 Open tasks:
@@ -92,6 +100,9 @@ ${clearedList}
 Saved notes (separate from tasks, with their own numbers):
 ${noteList}
 
+Today's checklist (the digest items, with fixed POSITION numbers; these are not task numbers):
+${checklistList}
+
 Commands:
 - add: title, category, and optionally deadline, remind, priority, note, show
 - sub: a sub-task. parent (number of the main task; use 0 for the task added earlier in this same message), title, and optionally deadline, remind, priority, note, show
@@ -100,16 +111,17 @@ Commands:
 - edit: id, plus only the fields to change: title, category, deadline, remind, priority, show, note. Use for renaming, changing category, setting a new exact deadline, changing reminders, or replacing a note. deadline "none" removes the deadline, note "none" clears the note, remind "none" turns reminders off
 - delay: id, plus to (new deadline) OR by (relative shift like 2d, -1d, 3h, -30m). Can also change remind or show
 - note: text, and optionally id. WITHOUT id it is a standalone note that stays in the digest until cleared ("take a note ...", "note down ..."). WITH id it is added to that task, only when the message says it is about one of the open tasks
-- notes: show the saved notes. To delete some, add clear: the note number(s) from the saved notes list, e.g. "3" or "3,5", in ONE action. clear "all" only if the message explicitly says all notes. If it's unclear which note, ask in "question". To bring back cleared notes: restore: the note's number from the recently cleared list if the message says which one, otherwise undo: 1 (last clear) or 2 (the one before)
+- notes: show the saved notes: both the standalone notes and the notes attached to tasks. To delete some (standalone notes only), add clear: the note number(s) from the saved notes list, e.g. "3" or "3,5", in ONE action. clear "all" only if the message explicitly says all notes. If it's unclear which note, ask in "question". To bring back cleared notes: restore: the note's number from the recently cleared list if the message says which one, otherwise undo: 1 (last clear) or 2 (the one before)
 - priority: id, level (normal or high)
 - todo: show the list. Optional view ("expanded") or id
 - today: show today's digest
+- daily: today's checklist. With no fields it shows the checklist. tick / cross / untick take POSITION numbers from today's checklist above (not task numbers), e.g. "1,3", "1-3" or "all". tick = done for today (the task itself stays open), cross = skipping it today, untick = put it back. Use it ONLY when the message says "for today", "today's", "tick", "cross off", "skip", "not today" or similar about an item on the checklist. A plain "done with X" / "finished X" means finish the whole task (done). If it is unclear which of the two is meant, ask in "question"
 - digest: time (e.g. 7:30am), changes when the next morning digest arrives
 
 Formats:
 - category is one of: ${Object.keys(CATEGORIES).join(", ")}
 - deadline and to: DD-MM-YYYY HH:MM, 24-hour IST. Date but no time -> 23:59. "end of day" or "EOD" 23:59, "morning" 09:00, "afternoon" 15:00, "evening" 18:00, "night" 21:00. For meetings and events the deadline is the start time.
-- remind: comma-separated. 6h / 30m / 2d = that long before the deadline; daily:3d = every day for 3 days before; daily:3d@18 = same at 6 PM; every:30m = repeat until the deadline; every:30m@3h = repeat only in the last 3 hours; +1d = after the deadline; none = off
+- remind: a comma-separated list, mix freely. 6h / 30m / 2d = that long before the deadline; +1d = after the deadline; daily:3d = every day for the 3 days before the deadline at 9 AM, daily:3d@18 = same at 6 PM; daily@15:00 = every day from today until the deadline at 3 PM; every:30m = repeat every 30 minutes until the deadline, every:30m@3h = repeat only in the last 3 hours; a clock time like 18:00 or 6pm = that time on the DEADLINE's day; today 19:00 or tomorrow 14:00 = that time today or tomorrow; DD-MM-YYYY HH:MM = one exact moment (use this for any other specific day, e.g. "7pm the day after tomorrow": read the date from the calendar above); none = off. Always write clock times in 24-hour form
 - show: when the task starts appearing in the daily digest/list. "today" = from today; a date DD-MM-YYYY = from that date; 7d = 7 days before the deadline; "default" = back to normal (edit only). Don't do the date math yourself.
 
 Output format: {"actions": [{"command": "...", ...fields}], "question": "..."}
@@ -128,6 +140,14 @@ The next examples also assume a recently finished task "#901 Finance essay".
 "mark the quiz as done, bring back the finance essay" -> {"actions":[{"command":"undo","id":901},{"command":"done","id":41}]}
 "reopen finance essay and make it urgent" -> {"actions":[{"command":"undo","id":901},{"command":"priority","id":901,"level":"high"}]}
 "bring back the one I finished before that" -> {"actions":[{"command":"undo","which":2}]}
+The next examples assume today's checklist is "1) Macro exam", "2) Stats quiz" and "3) Read chapter 4".
+"I'm done with the macro exam for today" -> {"actions":[{"command":"daily","tick":"1"}]}
+"tick off macro and the stats quiz" -> {"actions":[{"command":"daily","tick":"1,2"}]}
+"skip the stats quiz today" -> {"actions":[{"command":"daily","cross":"2"}]}
+"tick 1 and 3, cross 2" -> {"actions":[{"command":"daily","tick":"1,3","cross":"2"}]}
+"untick macro" -> {"actions":[{"command":"daily","untick":"1"}]}
+"tick everything" -> {"actions":[{"command":"daily","tick":"all"}]}
+"what's left on my daily to-do" -> {"actions":[{"command":"daily"}]}
 The next examples assume an open task "#41 Marketing quiz". Always take the real number from the open tasks list.
 "show the marketing quiz on my digest from today itself" -> {"actions":[{"command":"edit","id":41,"show":"today"}]}
 "start showing the quiz 5 days before" -> {"actions":[{"command":"edit","id":41,"show":"5d"}]}
@@ -137,11 +157,17 @@ The next examples assume an open task "#41 Marketing quiz". Always take the real
 "quiz is now due tomorrow 5pm" -> {"actions":[{"command":"edit","id":41,"deadline":"${tomorrow} 17:00"}]}
 "remind me 2 hours before the quiz" -> {"actions":[{"command":"edit","id":41,"remind":"2h"}]}
 "stop reminding me about the quiz" -> {"actions":[{"command":"edit","id":41,"remind":"none"}]}
+"remind me at 12pm and 1pm on the day of the quiz" -> {"actions":[{"command":"edit","id":41,"remind":"12:00, 13:00"}]}
+"remind me every day at 3pm and 11pm" -> {"actions":[{"command":"edit","id":41,"remind":"daily@15:00, daily@23:00"}]}
+"remind me every day at 3pm, and once at 7pm the day after tomorrow" -> {"actions":[{"command":"edit","id":41,"remind":"daily@15:00, ${dayAfter} 19:00"}]}
+"remind me at 7pm today" -> {"actions":[{"command":"edit","id":41,"remind":"today 19:00"}]}
+"add stats quiz due tomorrow 2pm, remind me at 12pm and 1pm" -> {"actions":[{"command":"add","title":"Stats quiz","category":"academics","deadline":"${tomorrow} 14:00","remind":"12:00, 13:00"}]}
 "push the quiz by a week" -> {"actions":[{"command":"delay","id":41,"by":"7d"}]}
 "done with the quiz" -> {"actions":[{"command":"done","id":41}]}
 "take a note: ask prof about the internship letter" -> {"actions":[{"command":"note","text":"ask prof about the internship letter"}]}
 "note down that I need to carry my ID card tomorrow" -> {"actions":[{"command":"note","text":"Carry my ID card"}]}
 "show my notes" -> {"actions":[{"command":"notes"}]}
+"do I have any notes for my to-dos?" -> {"actions":[{"command":"notes"}]}
 "clear note 3 and 5" -> {"actions":[{"command":"notes","clear":"3,5"}]}
 "clear all my notes" -> {"actions":[{"command":"notes","clear":"all"}]}
 "note on the quiz: chapters 3 to 5" -> {"actions":[{"command":"note","id":41,"text":"chapters 3 to 5"}]}
@@ -168,6 +194,17 @@ export function fixDeadline(text) {
   m = s.match(/^(\d{1,2}-\d{1,2}-\d{4})(?:\s+(\d{1,2}:\d{2}))?$/);
   if (m) return `${m[1]} ${m[2] ?? "23:59"}`;
   return s;
+}
+
+// Exact dates inside a reminder list ("2026-12-19 12:00", "19/12/2026 12:00") -> DD-MM-YYYY HH:MM
+function fixRemindDates(text) {
+  return text
+    .split(",")
+    .map((tok) => {
+      const t = tok.trim();
+      return /\d{4}/.test(t) && /\d{1,2}:\d{2}/.test(t) ? fixDeadline(t) : t;
+    })
+    .join(", ");
 }
 
 // "2 days" -> "2d", "1 week" -> "7d", "30 minutes before" -> "30m"
@@ -245,7 +282,7 @@ function cleanOpts(action) {
     }
     if (key === "deadline" || key === "to") v = fixDeadline(v);
     if (key === "by") v = shortDurations(v);
-    if (key === "remind") v = shortDurations(v);
+    if (key === "remind") v = fixRemindDates(shortDurations(v));
     if (key === "level" || key === "priority") {
       v = v.toLowerCase();
       if (["urgent", "important"].includes(v)) v = "high";
@@ -281,6 +318,7 @@ async function understand(env, text) {
     savedNotes: await listNotes(env),
     cleared: await clearedNotes(env),
     clears: await recentClears(env),
+    checklist: await syncDaily(env, new Date()).then((r) => r.items).catch(() => []),
   };
   const messages = [
     { role: "system", content: systemPrompt(snapshot, new Date()) },

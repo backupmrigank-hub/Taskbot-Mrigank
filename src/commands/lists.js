@@ -1,4 +1,5 @@
 import { COLORS } from "../config.js";
+import { allHandled, dailyEmbeds, dailyTitle, parsePositions, setStates, syncDaily } from "../daily.js";
 import { buildDigest } from "../digest.js";
 import { reply, replyEmbeds } from "../discord.js";
 import { buildTodoBlocks, packEmbeds } from "../render.js";
@@ -61,5 +62,59 @@ export const today = {
   definition: { name: "today", description: "Show today's digest (same as the morning one)", type: 1 },
   async run(c) {
     return replyEmbeds(c, await buildDigest(c.env, "today"));
+  },
+};
+
+// Today's checklist: the items from the digest, tickable for the day
+export const daily = {
+  definition: {
+    name: "daily",
+    description: "Today's checklist: see it, tick things off, or cross them off",
+    type: 1,
+    options: [
+      { name: "tick", description: "Position numbers done for today, e.g. 1,3 or 1-3 or all", type: 3, required: false },
+      { name: "cross", description: "Position numbers you're skipping today, e.g. 2", type: 3, required: false },
+      { name: "untick", description: "Position numbers to put back to untouched, e.g. 1", type: 3, required: false },
+    ],
+  },
+
+  async run(c) {
+    const { opts, env } = c;
+    const now = new Date();
+    let snap = await syncDaily(env, now);
+
+    const changes = [
+      ["tick", "tick", "✅ Ticked"],
+      ["cross", "cross", "❌ Crossed off"],
+      ["untick", null, "↩️ Put back"],
+    ].filter(([key]) => opts[key] !== undefined);
+
+    let content;
+    if (changes.length) {
+      if (!snap.items.length) return reply("Your checklist is empty today, so there's nothing to tick.");
+      const valid = new Set(snap.items.map((i) => i.pos));
+      const parsed = [];
+      for (const [key, state, label] of changes) {
+        const p = parsePositions(opts[key], valid);
+        if (p.error) return reply(`⚠️ I couldn't read ${p.error} for \`${key}\`. Use position numbers like \`1,3\` or \`1-3\` or \`all\`.`);
+        if (p.missing) {
+          return reply(`⚠️ There's no item ${p.missing.join(", ")} on today's checklist (it has 1–${Math.max(...valid)}). Nothing was changed.`);
+        }
+        parsed.push({ state, label, positions: p.positions });
+      }
+      const seen = new Set();
+      for (const p of parsed) {
+        for (const n of p.positions) {
+          if (seen.has(n)) return reply(`⚠️ Item ${n} is in more than one of tick / cross / untick. Nothing was changed.`);
+          seen.add(n);
+        }
+      }
+      for (const p of parsed) await setStates(env, snap.day, p.positions, p.state);
+      content = parsed.map((p) => `${p.label}: ${p.positions.join(", ")}`).join("\n");
+      snap = await syncDaily(env, now);
+    }
+
+    const note = !changes.length && snap.items.length && allHandled(snap.items) ? "🎉 Everything on today's list is handled." : content;
+    return replyEmbeds(c, dailyEmbeds(snap, now, dailyTitle("🗓️ Today's checklist", now)), note);
   },
 };

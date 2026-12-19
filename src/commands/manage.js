@@ -11,6 +11,7 @@ import {
   restoreNotes,
   getOpenByNum,
   getTask,
+  listOpen,
   purgeFinished,
   recentFinished,
   reopenTask,
@@ -234,7 +235,7 @@ export const edit = {
     }
     const deadlineChanged = newDeadline !== t.deadline;
     const remindGiven = opts.remind !== undefined;
-    const spec = (remindGiven ? opts.remind.trim() : t.remind_spec) || DEFAULT_REMIND;
+    let spec = (remindGiven ? opts.remind.trim() : t.remind_spec) || DEFAULT_REMIND;
     if (remindGiven && !newDeadline && spec.toLowerCase() !== "none") {
       return reply("⚠️ Reminders need a deadline. Set one with `deadline:` first.");
     }
@@ -243,6 +244,7 @@ export const edit = {
     if (rebuild) {
       plan = planReminders(spec, newDeadline);
       if (plan.problem) return reply(plan.problem);
+      spec = plan.spec ?? spec;
     }
     if (deadlineChanged) {
       set.deadline = newDeadline;
@@ -317,11 +319,12 @@ export const delay = {
       if (showDays === null) return reply("⚠️ Couldn't read `show`. Use a number of days, e.g. 7d");
     }
 
-    const spec = (opts.remind !== undefined ? opts.remind.trim() : t.remind_spec) || DEFAULT_REMIND;
+    let spec = (opts.remind !== undefined ? opts.remind.trim() : t.remind_spec) || DEFAULT_REMIND;
     let plan = { times: [] };
     if (newDeadline) {
       plan = planReminders(spec, newDeadline);
       if (plan.problem) return reply(plan.problem);
+      spec = plan.spec ?? spec;
     } else if (opts.remind !== undefined && spec.toLowerCase() !== "none") {
       return reply("⚠️ Reminders need a deadline. Set one with `to:` first.");
     }
@@ -421,7 +424,7 @@ export const priority = {
 export const notes = {
   definition: {
     name: "notes",
-    description: "See your notes, clear them, or undo a clear",
+    description: "See your notes (standalone and task notes), clear them, or undo a clear",
     type: 1,
     options: [
       { name: "clear", description: "Note number(s) to clear, e.g. 3 or 3, 5 — or all", type: 3, required: false },
@@ -442,13 +445,31 @@ export const notes = {
     }
 
     const all = await listNotes(env);
-    if (!all.length) return reply("🗒️ You have no notes.");
+    // Notes written on tasks (/add note:, /note id:, /edit note:) are listed here too
+    const taskNotes = (await listOpen(env)).filter((t) => t.note).sort((a, b) => a.num - b.num);
 
     if (opts.clear === undefined) {
-      const block = all.map((n) => `**#${n.id}** ${n.text}`).join("\n");
-      return replyEmbeds(
-        c,
-        packEmbeds([block], { title: "🗒️ Notes", color: COLORS.list, footer: "Clear with /notes clear: 3 (or 3, 5 or all)" })
+      if (!all.length && !taskNotes.length) return reply("🗒️ You have no notes.");
+      const blocks = [];
+      if (all.length) blocks.push(`**🗒️ Standalone notes**\n${all.map((n) => `**#${n.id}** ${n.text}`).join("\n")}`);
+      if (taskNotes.length) {
+        const lines = taskNotes.map((t) => `**#${t.num} ${t.title}**\n${t.note.split("\n").map((l) => `> ${l}`).join("\n")}`);
+        blocks.push(`**📝 Task notes**\n${lines.join("\n\n")}`);
+      }
+      const footer = [
+        all.length ? "Clear standalone notes: /notes clear: 3 (or 3, 5 or all)" : null,
+        taskNotes.length ? "Change a task's note: /note or /edit" : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      return replyEmbeds(c, packEmbeds(blocks, { title: "🗒️ Notes", color: COLORS.list, footer }));
+    }
+
+    if (!all.length) {
+      return reply(
+        taskNotes.length
+          ? "🗒️ You have no standalone notes to clear. Task notes are changed with `/edit id:N note:none`."
+          : "🗒️ You have no notes."
       );
     }
 

@@ -64,6 +64,7 @@ async function createTask({ opts, env }, { isSub }) {
     spec = (opts.remind ?? "").trim() || DEFAULT_REMIND;
     plan = planReminders(spec, deadline);
     if (plan.problem) return reply(plan.problem);
+    spec = plan.spec ?? spec; // "today 7pm" is saved as a real date, so rebuilding later doesn't move it
   } else if (opts.remind && opts.remind.trim().toLowerCase() !== "none") {
     return reply("⚠️ Reminders need a deadline. Add a deadline, or leave `remind` blank.");
   }
