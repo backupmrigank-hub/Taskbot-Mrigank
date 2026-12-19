@@ -1,4 +1,4 @@
-import { IST_OFFSET_MS } from "./config.js";
+import { DAY_START_HOUR, IST_OFFSET_MS } from "./config.js";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -13,11 +13,36 @@ export function istNowParts(now = new Date()) {
   return {
     h: d.getUTCHours(),
     min: d.getUTCMinutes(),
-    dateKey: d.toISOString().slice(0, 10), // "YYYY-MM-DD" in IST
+    dateKey: d.toISOString().slice(0, 10), // "YYYY-MM-DD" in IST (calendar date)
+    dayKey: istDayKey(now), // "YYYY-MM-DD" of the 3 AM-to-3 AM day
   };
 }
 
 export const istDateKey = (iso) => toIST(iso).toISOString().slice(0, 10);
+
+// The "day" key: the IST date, but a day starts at DAY_START_HOUR (3 AM), not midnight.
+// So 1 AM on the 20th still belongs to the 19th.
+export const istDayKey = (x = new Date()) =>
+  new Date(new Date(x).getTime() + IST_OFFSET_MS - DAY_START_HOUR * 3600000).toISOString().slice(0, 10);
+
+// The moment of a clock time (h, min) on a given 3 AM-to-3 AM day. Times before 3 AM belong to the
+// next calendar date (1 AM "on the 19th" is the night after the 19th).
+export function dayTimeToDate(dayKey, h, min) {
+  const [y, m, d] = dayKey.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d + (h < DAY_START_HOUR ? 1 : 0), h, min) - IST_OFFSET_MS);
+}
+
+// Date -> "DD-MM-YYYY HH:MM" in IST: the same format you type deadlines in
+export function formatDeadlineInput(x) {
+  const d = toIST(x);
+  return `${pad2(d.getUTCDate())}-${pad2(d.getUTCMonth() + 1)}-${d.getUTCFullYear()} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+}
+
+// Minutes since the day started (0 = 3:00 AM, 1439 = 2:59 AM the next morning)
+export function dayMinute(now = new Date()) {
+  const { h, min } = istNowParts(now);
+  return (h * 60 + min - DAY_START_HOUR * 60 + 1440) % 1440;
+}
 
 export function addDaysKey(dateKey, n) {
   const [y, m, d] = dateKey.split("-").map(Number);
@@ -51,9 +76,9 @@ export function formatISTLong(iso) {
   return `${dateKeyLabel(istDateKey(iso))}, ${formatISTTime(iso)}`;
 }
 
-// Calendar days from today (IST) to the deadline's date (IST). Negative = past.
+// Days from today to the deadline's day, where a day runs 3 AM to 3 AM (IST). Negative = past.
 export function dayDiffIST(iso, now = new Date()) {
-  return Math.round((Date.parse(istDateKey(iso)) - Date.parse(istNowParts(now).dateKey)) / 86400000);
+  return Math.round((Date.parse(istDayKey(iso)) - Date.parse(istDayKey(now))) / 86400000);
 }
 
 // "20-12-2026 18:00" (IST) -> ISO string in UTC, or null if invalid
@@ -111,6 +136,6 @@ export function formatDuration(ms) {
 
 // When a task enters the daily list, as a friendly label
 export function showFromLabel(deadlineIso, days, now = new Date()) {
-  const key = addDaysKey(istDateKey(deadlineIso), -days);
-  return key <= istNowParts(now).dateKey ? "today" : dateKeyLabel(key);
+  const key = addDaysKey(istDayKey(deadlineIso), -days);
+  return key <= istDayKey(now) ? "today" : dateKeyLabel(key);
 }

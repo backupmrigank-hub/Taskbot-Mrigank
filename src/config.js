@@ -39,3 +39,15 @@ export const MAX_REMINDERS_PER_TASK = 300; // safety cap per task
 
 // Finished items kept before older ones are deleted for good (/undo works on these)
 export const FINISHED_BUFFER = 2;
+
+// A "day" runs from 3 AM to 3 AM (IST). "Today", "overdue" and the daily checklist all roll over
+// at this hour instead of midnight.
+export const DAY_START_HOUR = 3;
+
+// The daily checklist is sent again at these times (IST, 24-hour). A send is skipped when
+// everything on the list is already ticked, crossed or finished. /daily always works.
+export const DAILY_SEND_TIMES = [
+  { time: "18:00", title: "🌆 Evening check" },
+  { time: "23:50", title: "🌙 Last call" },
+];
+export const MAX_DAILY_ITEMS = 60; // safety cap on one day's checklist

@@ -3,44 +3,73 @@ import {
   DAILY_REMINDER_HOUR,
   EVERY_MIN_MINUTES,
   HIGH_MARK,
-  IST_OFFSET_MS,
   MAX_REMINDERS_PER_TASK,
   MAX_TASKS_PER_RUN,
   UNIT_MS,
 } from "./config.js";
 import { sortTasks } from "./tasks.js";
-import { formatDuration, formatIST } from "./time.js";
+import {
+  addDaysKey,
+  dayTimeToDate,
+  formatDeadlineInput,
+  formatDuration,
+  formatIST,
+  istDayKey,
+  pad2,
+  parseDeadlineIST,
+  parseTimeOfDay,
+} from "./time.js";
 import { openDMChannel, sendMessage } from "./discord.js";
 
-const EXAMPLES = "6h, 30m, 2d, daily:3d, daily:3d@18, +1d, every:30m, every:30m@3h, hourly, none";
+const EXAMPLES =
+  "6h, 30m, daily:3d, daily@15:00, 6pm, today 7pm, 19-12-2026 19:00, +1d, every:30m, every:30m@3h, hourly, none";
 
-// Turns "daily:3d, 6h, every:30m@3h, +1d" into UTC Date objects, or { error, hint }
-//   6h / 30m / 2d       -> that long BEFORE the deadline
-//   daily:3d            -> every day for the 3 days before, at 9:00 AM IST (daily:3d@18 = 6 PM)
-//   every:30m           -> repeats every 30 minutes from now until the deadline
-//   every:30m@3h        -> repeats every 30 minutes, only during the last 3 hours before the deadline
-//   hourly              -> same as every:1h
-//   +1d                 -> that long AFTER the deadline
-//   none                -> no reminders
+// A clock time that must be spelled clearly: "18:00", "6pm", "6:30pm" (a bare "6" is not accepted)
+const parseClock = (text) => (/[:ap]/.test(text) ? parseTimeOfDay(text) : null);
+
+// Turns "daily@15:00, 6h, 6pm, 19-12-2026 19:00, every:30m@3h, +1d" into UTC Date objects.
+// Returns { times, spec } or { error, hint }. `spec` is the same schedule with today/tomorrow turned into
+// real dates, so rebuilding the reminders later (after /delay, /undo...) doesn't move them.
+//
+//   BEFORE the deadline:   6h  30m  2d
+//   AFTER the deadline:    +1d  +2h
+//   Daily:                 daily:3d          each of the 3 days before the deadline, at 9:00 AM
+//                          daily:3d@18:30    same, at 6:30 PM (also @18 or @6pm)
+//                          daily@15:00       every day from today up to the deadline, at 3 PM
+//                          daily             same, at 9:00 AM
+//   Repeating:             every:30m         every 30 minutes from now until the deadline
+//                          every:30m@3h      every 30 minutes, only during the last 3 hours
+//                          hourly            same as every:1h
+//   A clock time:          18:00  6pm        that time on the DEADLINE's day
+//                          today 19:00  tomorrow 2pm
+//   An exact moment:       19-12-2026 19:00  (or 19-12-2026 7pm)
+//   Nothing:               none
 export function buildReminderTimes(spec, deadlineIso, now = new Date()) {
   const deadline = new Date(deadlineIso);
   const end = deadline.getTime();
   const nowMs = now.getTime();
+  const deadlineDay = istDayKey(deadline);
+  const todayKey = istDayKey(now);
   const times = [];
+  const kept = [];
   for (const raw of spec.split(",")) {
-    const tok = raw.trim().toLowerCase();
+    const tok = raw.trim().toLowerCase().replace(/^at\s+/, "");
     if (!tok) continue;
-    if (tok === "none") return { times: [] };
+    if (tok === "none") return { times: [], spec: "none" };
+    let keep = tok;
     let m;
-    if ((m = tok.match(/^daily:(\d+)d(?:@(\d{1,2}))?$/))) {
-      const days = Number(m[1]);
-      const hour = m[2] === undefined ? DAILY_REMINDER_HOUR : Number(m[2]);
-      if (hour > 23) return { error: tok };
-      const ist = new Date(end + IST_OFFSET_MS);
-      for (let k = days; k >= 1; k--) {
-        times.push(
-          new Date(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate() - k, hour, 0) - IST_OFFSET_MS)
-        );
+    if ((m = tok.match(/^daily:(\d+)d(?:@(.+))?$/))) {
+      const t = m[2] === undefined ? { h: DAILY_REMINDER_HOUR, min: 0 } : parseTimeOfDay(m[2]);
+      if (!t) return { error: tok };
+      for (let k = Number(m[1]); k >= 1; k--) times.push(dayTimeToDate(addDaysKey(deadlineDay, -k), t.h, t.min));
+    } else if ((m = tok.match(/^daily(?:@(.+))?$/))) {
+      const t = m[1] === undefined ? { h: DAILY_REMINDER_HOUR, min: 0 } : parseTimeOfDay(m[1]);
+      if (!t) return { error: tok };
+      const span = Math.round((Date.parse(deadlineDay) - Date.parse(todayKey)) / 86400000);
+      if (span > 400) return { error: tok, hint: "⚠️ That deadline is too far away for a daily reminder. Use `daily:7d` to limit it to the last week." };
+      for (let k = 0; k <= span; k++) {
+        const d = dayTimeToDate(addDaysKey(todayKey, k), t.h, t.min);
+        if (d.getTime() < end) times.push(d);
       }
     } else if (tok === "hourly" || (m = tok.match(/^every:(\d+)([mhd])(?:@(\d+)([mhd]))?$/))) {
       const step = tok === "hourly" ? UNIT_MS.h : Number(m[1]) * UNIT_MS[m[2]];
@@ -61,11 +90,26 @@ export function buildReminderTimes(spec, deadlineIso, now = new Date()) {
       times.push(new Date(end + Number(m[1]) * UNIT_MS[m[2]]));
     } else if ((m = tok.match(/^(\d+)([mhd])$/))) {
       times.push(new Date(end - Number(m[1]) * UNIT_MS[m[2]]));
+    } else if ((m = tok.match(/^(today|tomorrow)\s+(.+)$/))) {
+      const t = parseClock(m[2]);
+      if (!t) return { error: tok };
+      const d = dayTimeToDate(m[1] === "today" ? todayKey : addDaysKey(todayKey, 1), t.h, t.min);
+      times.push(d);
+      keep = formatDeadlineInput(d); // pinned to a real date
+    } else if ((m = tok.match(/^(\d{1,2})-(\d{1,2})-(\d{4})\s+(.+)$/))) {
+      const t = parseClock(m[4]);
+      const iso = t && parseDeadlineIST(`${m[1]}-${m[2]}-${m[3]} ${pad2(t.h)}:${pad2(t.min)}`);
+      if (!iso) return { error: tok };
+      times.push(new Date(iso));
+    } else if (parseClock(tok)) {
+      const t = parseClock(tok);
+      times.push(dayTimeToDate(deadlineDay, t.h, t.min));
     } else {
       return { error: tok };
     }
+    kept.push(keep);
   }
-  return { times };
+  return { times, spec: kept.join(", ") };
 }
 
 // Checks a spec and returns the future reminder times (sorted ISO strings),
@@ -83,7 +127,7 @@ export function planReminders(spec, deadlineIso, now = new Date()) {
       problem: `⚠️ That makes ${times.length} reminders (the limit is ${MAX_REMINDERS_PER_TASK}). Narrow it, e.g. \`every:30m@6h\` repeats only in the last 6 hours.`,
     };
   }
-  return { times };
+  return { times, spec: r.spec };
 }
 
 // Replaces a task's unsent reminders with these times

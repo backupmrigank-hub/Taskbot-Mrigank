@@ -14,7 +14,7 @@ export function reply(content) {
 
 // Embed reply. `groups` = list of messages, each a list of embeds.
 // The first message is the reply; any others go out as follow-ups.
-export function replyEmbeds(c, groups) {
+export function replyEmbeds(c, groups, content) {
   const [first, ...rest] = groups;
   if (rest.length) {
     c.ctx.waitUntil(
@@ -26,7 +26,7 @@ export function replyEmbeds(c, groups) {
   }
   return Response.json({
     type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
-    data: { embeds: first },
+    data: content ? { content, embeds: first } : { embeds: first },
   });
 }
 

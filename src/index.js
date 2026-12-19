@@ -1,5 +1,6 @@
 import { verifyKey, InteractionType, InteractionResponseType } from "discord-interactions";
 import { DEFINITIONS, HANDLERS } from "./commands/index.js";
+import { sendDailyIfDue } from "./daily.js";
 import { sendDigestIfDue } from "./digest.js";
 import { reply } from "./discord.js";
 import { sendDueReminders } from "./reminders.js";
@@ -66,6 +67,11 @@ export default {
           await sendDigestIfDue(env);
         } catch (e) {
           console.error("digest:", e.message);
+        }
+        try {
+          await sendDailyIfDue(env);
+        } catch (e) {
+          console.error("daily:", e.message);
         }
       })()
     );

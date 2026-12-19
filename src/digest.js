@@ -1,26 +1,7 @@
-import {
-  CATEGORIES,
-  COLORS,
-  DIGEST_DEFAULT_TIME,
-  DIGEST_PRIORITY_FIRST,
-  HIGH_MARK,
-} from "./config.js";
-import {
-  deleteSetting,
-  getSetting,
-  listNotes,
-  listOpen,
-  setSetting,
-  showDaysFor,
-  sortTasks,
-} from "./tasks.js";
-import {
-  dateKeyLabel,
-  dayDiffIST,
-  formatIST,
-  formatISTTime,
-  istNowParts,
-} from "./time.js";
+import { COLORS, DIGEST_DEFAULT_TIME } from "./config.js";
+import { DAILY_FOOTER, dailyTitle, renderDaily, syncDaily } from "./daily.js";
+import { deleteSetting, getSetting, listNotes, setSetting } from "./tasks.js";
+import { istNowParts } from "./time.js";
 import { packEmbeds } from "./render.js";
 import { openDMChannel, sendMessage } from "./discord.js";
 
@@ -28,6 +9,7 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 // Builds the digest and returns it as messages of embeds (see packEmbeds).
 // mode "morning" = the 9 AM DM, "today" = the /today command.
+// The task part IS today's daily checklist (see daily.js), so the numbering and ticks match /daily.
 export async function buildDigest(env, mode = "morning", now = new Date()) {
   // A problem with notes must never stop the task digest from going out
   let notes = [];
@@ -38,58 +20,32 @@ export async function buildDigest(env, mode = "morning", now = new Date()) {
     console.error("notes:", e.message);
     notesFailed = true;
   }
-  const open = await listOpen(env);
-  const byId = new Map(open.map((t) => [t.id, t]));
-  const hasChildren = new Set(open.filter((t) => t.parent_id).map((t) => t.parent_id));
-
-  const overdue = [];
-  const today = [];
-  const soon = [];
-  let undated = 0;
-  for (const t of open) {
-    if (!t.deadline) {
-      if (!hasChildren.has(t.id)) undated++; // a main item with no deadline is just a container
-      continue;
-    }
-    const diff = dayDiffIST(t.deadline, now);
-    t._diff = diff;
-    if (diff < 0) overdue.push(t);
-    else if (diff === 0) today.push(t);
-    else if (diff <= showDaysFor(t)) soon.push(t);
-  }
-
-  const sorter = (list) => sortTasks(list, { priorityFirst: DIGEST_PRIORITY_FIRST });
-
-  const line = (t, kind) => {
-    const parent = t.parent_id ? byId.get(t.parent_id) : null;
-    const icon = (CATEGORIES[t.category] ?? "📌").split(" ")[0];
-    let s = `${icon} ${t.num}) ${t.priority === "high" ? `${HIGH_MARK} ` : ""}${t.title}${parent ? ` (${parent.title})` : ""}`;
-    if (kind === "today") s += ` — ${formatISTTime(t.deadline)}`;
-    if (kind === "soon") s += ` — ${t._diff === 1 ? "tomorrow" : `in ${t._diff} days`} · ${formatIST(t.deadline)}`;
-    if (kind === "overdue") s += ` — ${plural(-t._diff, "day")} overdue · ${formatIST(t.deadline)}`;
-    return s;
-  };
 
   const blocks = [];
-  if (overdue.length) blocks.push(`**⚠️ Overdue**\n${sorter(overdue).map((t) => line(t, "overdue")).join("\n")}`);
-  const anything = overdue.length || today.length || soon.length;
-  if (anything) {
-    blocks.push(
-      `**📌 Coming today**\n${today.length ? sorter(today).map((t) => line(t, "today")).join("\n") : "Nothing due today ✅"}`
-    );
-    if (soon.length) blocks.push(`**👀 Coming up in the week**\n${sorter(soon).map((t) => line(t, "soon")).join("\n")}`);
-  } else {
-    blocks.push("Nothing on your plate today 🎉");
+  let open = [];
+  try {
+    const snap = await syncDaily(env, now);
+    open = snap.open;
+    blocks.push(...renderDaily(snap.items, now, snap.day).blocks);
+  } catch (e) {
+    console.error("daily:", e.message);
+    blocks.push("⚠️ Couldn't build today's checklist this time. Try /todo.");
   }
+
   if (notes.length) {
     blocks.push(`**🗒️ Notes**\n${notes.map((n) => `• ${n.text.replace(/\n/g, "\n  ")} \`#${n.id}\``).join("\n")}\n_Clear with /notes_`);
   }
   if (notesFailed) blocks.push("_⚠️ Couldn't load your notes this time. Try /notes._");
+
+  const hasChildren = new Set(open.filter((t) => t.parent_id).map((t) => t.parent_id));
+  const undated = open.filter((t) => !t.deadline && !hasChildren.has(t.id)).length; // a main item with no deadline is just a container
   if (undated) blocks.push(`_📋 ${plural(undated, "undated task")} — see /todo_`);
 
-  const dayLabel = dateKeyLabel(istNowParts(now).dateKey);
-  const title = mode === "morning" ? `☀️ Good morning — ${dayLabel}` : `📅 Today — ${dayLabel}`;
-  return packEmbeds(blocks, { title, color: COLORS.digest });
+  return packEmbeds(blocks, {
+    title: dailyTitle(mode === "morning" ? "☀️ Good morning" : "📅 Today", now),
+    color: COLORS.digest,
+    footer: DAILY_FOOTER,
+  });
 }
 
 export async function sendDigest(env) {
