@@ -1,5 +1,6 @@
 import { CATEGORIES, COLORS, DEFAULT_REMIND, HIGH_MARK } from "../config.js";
 import { reply, replyEmbeds } from "../discord.js";
+import { lastChange, undoLastChange } from "../daily.js";
 import { planReminders, saveReminders } from "../reminders.js";
 import { packEmbeds, summarizeTimes } from "../render.js";
 import {
@@ -81,7 +82,7 @@ async function restoredReply(env, clear) {
 export const undo = {
   definition: {
     name: "undo",
-    description: "Undo your last finished task or cleared note",
+    description: "Undo your last finished task, cleared note or checklist tick",
     type: 1,
     options: [
       {
@@ -99,9 +100,17 @@ export const undo = {
     const which = opts.which ?? 1;
     const list = await recentFinished(env, 10);
     if (opts.which === undefined && opts.task_id === undefined) {
-      // Plain /undo reverses whichever happened last: finishing a task or clearing notes
+      // Plain /undo reverses whichever happened last: finishing a task, clearing notes, or a checklist tick/cross
       const [clear] = await recentClears(env);
-      if (clear && (!list[0] || clear.cleared_at > (list[0].done_at ?? ""))) return restoredReply(env, clear);
+      const change = await lastChange(env);
+      const taskAt = list[0]?.done_at ?? "";
+      if (change && change.at > taskAt && change.at > (clear?.cleared_at ?? "")) {
+        const back = await undoLastChange(env, change);
+        if (!back) return reply("That checklist change was from an earlier day, and the list has been reset since, so there's nothing to put back.");
+        const label = { tick: "back to ✅ ticked", cross: "back to ❌ crossed", null: "back to untouched" };
+        return reply(`↩️ Undid your last checklist change:\n${back.map((b) => `• ${b.pos}) ${b.title} → ${label[b.state ?? "null"]}`).join("\n")}`);
+      }
+      if (clear && clear.cleared_at > taskAt) return restoredReply(env, clear);
     }
     // task_id is internal: /t uses it to reopen one specific task
     const t = opts.task_id !== undefined ? list.find((x) => x.id === opts.task_id) : list[which - 1];

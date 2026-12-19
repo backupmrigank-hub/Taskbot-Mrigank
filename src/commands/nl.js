@@ -12,6 +12,23 @@ import { delay, done, edit, note, notes, priority, undo } from "./manage.js";
 import { digest } from "./system.js";
 
 const MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+
+// Discord is told "thinking..." straight away and the real answer is edited in later. Cloudflare only keeps a
+// Worker alive for about 30 seconds after it has answered Discord, so the whole job gets a hard budget and
+// every path ends in an edit, never a message stuck on "thinking...".
+const BUDGET_MS = 24000; // the whole job
+const FIRST_TRY_MS = 14000; // the first AI call, so a slow one still leaves time for a retry
+const budgetOf = (env) => Number(env.T_BUDGET_MS) || BUDGET_MS; // T_BUDGET_MS: optional override (used by tests)
+
+function timeLimit(promise, ms, what) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${what} timed out after ${(ms / 1000).toFixed(ms < 3000 ? 1 : 0)}s`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
 const MAX_ACTIONS = 8;
 // /done permanently deletes all but the last 2 finished items, so never finish more than
 // that from one message: a misread would otherwise be impossible to /undo.
@@ -107,7 +124,7 @@ Commands:
 - add: title, category, and optionally deadline, remind, priority, note, show
 - sub: a sub-task. parent (number of the main task; use 0 for the task added earlier in this same message), title, and optionally deadline, remind, priority, note, show
 - done: id
-- undo: reopens a finished task. If the message names or describes the task, set id to its number (901, 902, ...) from the recently finished list. With no fields at all ("undo that"), it reverses the last thing: a finished task or cleared notes. which = 1 for "the last task I finished", 2 for the one before. To bring back a task AND change it, do the undo first and use the same 9xx number as id in the later action
+- undo: reopens a finished task. If the message names or describes the task, set id to its number (901, 902, ...) from the recently finished list. With no fields at all ("undo that"), it reverses the last thing: a finished task or cleared notes. which = 1 for "the last task I finished", 2 for the one before. To bring back a task AND change it, do the undo first and use the same 9xx number as id in the later action. undo is ONLY for tasks in the recently finished list above (or cleared notes). A checklist item that is ticked or crossed is NOT a finished task: to put it back use daily untick
 - edit: id, plus only the fields to change: title, category, deadline, remind, priority, show, note. Use for renaming, changing category, setting a new exact deadline, changing reminders, or replacing a note. deadline "none" removes the deadline, note "none" clears the note, remind "none" turns reminders off
 - delay: id, plus to (new deadline) OR by (relative shift like 2d, -1d, 3h, -30m). Can also change remind or show
 - note: text, and optionally id. WITHOUT id it is a standalone note that stays in the digest until cleared ("take a note ...", "note down ..."). WITH id it is added to that task, only when the message says it is about one of the open tasks
@@ -115,7 +132,7 @@ Commands:
 - priority: id, level (normal or high)
 - todo: show the list. Optional view ("expanded") or id
 - today: show today's digest
-- daily: today's checklist. With no fields it shows the checklist. tick / cross / untick take POSITION numbers from today's checklist above (not task numbers), e.g. "1,3", "1-3" or "all". tick = done for today (the task itself stays open), cross = skipping it today, untick = put it back. Use it ONLY when the message says "for today", "today's", "tick", "cross off", "skip", "not today" or similar about an item on the checklist. A plain "done with X" / "finished X" means finish the whole task (done). If it is unclear which of the two is meant, ask in "question"
+- daily: today's checklist. With no fields it shows the checklist. tick / cross / untick take POSITION numbers from today's checklist above (not task numbers), e.g. "1,3", "1-3" or "all". tick = done for today (the task itself stays open), cross = skipping it today, untick = put it back ("open X again for today", "unfinished", "bring back X" or "undo the tick" for an item that is ticked or crossed on the checklist). Use it ONLY when the message says "for today", "today's", "tick", "cross off", "skip", "not today" or similar about an item on the checklist. A plain "done with X" / "finished X" means finish the whole task (done). If it is unclear which of the two is meant, ask in "question"
 - digest: time (e.g. 7:30am), changes when the next morning digest arrives
 
 Formats:
@@ -146,6 +163,8 @@ The next examples assume today's checklist is "1) Macro exam", "2) Stats quiz" a
 "skip the stats quiz today" -> {"actions":[{"command":"daily","cross":"2"}]}
 "tick 1 and 3, cross 2" -> {"actions":[{"command":"daily","tick":"1,3","cross":"2"}]}
 "untick macro" -> {"actions":[{"command":"daily","untick":"1"}]}
+"actually open the stats quiz again for today (unfinished)" -> {"actions":[{"command":"daily","untick":"2"}]}
+"bring back the macro exam I crossed off today" -> {"actions":[{"command":"daily","untick":"1"}]}
 "tick everything" -> {"actions":[{"command":"daily","tick":"all"}]}
 "what's left on my daily to-do" -> {"actions":[{"command":"daily"}]}
 The next examples assume an open task "#41 Marketing quiz". Always take the real number from the open tasks list.
@@ -328,9 +347,21 @@ async function understand(env, text) {
   const attempts = [{ response_format: { type: "json_schema", json_schema: SCHEMA } }, {}];
   const seen = [];
   let incomplete = null;
-  for (const extra of attempts) {
+  const startedAt = Date.now();
+  // The AI part gets a little less than the whole job, so its own (informative) message wins and the outer backstop only fires if something else hangs
+  const budget = budgetOf(env) * 0.75;
+  for (const [attempt, extra] of attempts.entries()) {
+    const left = budget - (Date.now() - startedAt);
+    if (left < Math.min(3000, budget / 4)) {
+      seen.push("ran out of time");
+      break;
+    }
     try {
-      const out = await env.AI.run(MODEL, { messages, temperature: 0, max_tokens: 800, ...extra });
+      const out = await timeLimit(
+        env.AI.run(MODEL, { messages, temperature: 0, max_tokens: 800, ...extra }),
+        attempt === 0 ? Math.min(FIRST_TRY_MS, left, budget * 0.6) : left,
+        "The AI"
+      );
       const raw = out.response ?? out.choices?.[0]?.message?.content;
       let parsed = readJSON(raw);
       if (parsed?.command) parsed = { actions: [parsed] }; // a single action without the wrapper
@@ -357,14 +388,42 @@ const isRestore = (a) => a.command === "undo" || (a.command === "notes" && (a.un
 
 // Task numbers are reused and "the last finished task" changes as actions run, so work out
 // which actual task or clear each action means *before* running any of them.
-function pin(action, snap) {
+// Words in a message that could name a task (short and filler words ignored)
+const STOP = new Set(["the", "and", "for", "with", "task", "this", "that", "from", "next", "today", "again", "bring", "back", "open", "mark", "list", "daily", "tick", "done", "unfinished", "actually", "crossed", "checklist", "undo"]);
+const wordsOf = (s) => (String(s).toLowerCase().match(/[a-z0-9]{3,}/g) ?? []).filter((w) => !STOP.has(w));
+
+// The one checklist item that is ticked or crossed and that the message names, or null
+function checklistHit(text, checklist) {
+  const said = new Set(wordsOf(text));
+  const scored = (checklist ?? [])
+    .filter((i) => i.status === "tick" || i.status === "cross")
+    .map((i) => ({ i, score: wordsOf(i.title).filter((w) => said.has(w)).length }))
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score);
+  if (!scored.length || (scored[1] && scored[1].score === scored[0].score)) return null;
+  return scored[0].i;
+}
+
+function pin(action, snap, text = "") {
   const a = { ...action };
   const finishedAt = (n) => snap.finished[Number(n) - FINISHED_REF - 1];
   if (a.command === "undo") {
     const which = Number(a.which);
     const target = a.id != null ? finishedAt(a.id) : [1, 2].includes(which) ? snap.finished[which - 1] : null;
-    if (target) a.taskId = target.id;
-    else if (a.id != null || [1, 2].includes(which)) a.problem = "⚠️ I couldn't find that in your recently finished tasks. Only the last 2 are kept.";
+    // A ticked or crossed checklist item is not a finished task. "Open Maybank again for today" means untick,
+    // whatever the AI picked, as long as the message names that item and no finished task.
+    const said = new Set(wordsOf(text));
+    const namesFinished = snap.finished.some((t) => wordsOf(t.title).some((w) => said.has(w)));
+    const hit = !namesFinished ? checklistHit(text, snap.checklist) : null;
+    if (hit && (!target || a.id == null) && a.task_id === undefined) {
+      a.command = "daily";
+      a.untick = String(hit.pos);
+      delete a.id;
+      delete a.which;
+    } else if (target) a.taskId = target.id;
+    else if (a.id != null || [1, 2].includes(which)) {
+      a.problem = "⚠️ I couldn't find that in your recently finished tasks (only the last 2 are kept). If you meant something you ticked or crossed on today's checklist, say e.g. `/t untick maybank`.";
+    }
   } else if (a.command === "notes") {
     let batch;
     if (a.restore != null) batch = snap.cleared.find((n) => n.id === Number(a.restore))?.batch;
@@ -438,7 +497,7 @@ async function call(c, method, path, payload) {
   if (!res.ok) console.error("discord", method, res.status, await res.text());
 }
 
-async function work(c) {
+async function workInner(c) {
   const text = c.opts.text;
   const quote = `> ${text.slice(0, 300).replace(/\n/g, " ")}\n`;
   let parsed;
@@ -457,7 +516,7 @@ async function work(c) {
   let dones = 0;
   let clears = 0;
   // Restores run first, so a "done" in the same message can't push the wanted task out of the undo buffer
-  const planned = parsed.actions.slice(0, MAX_ACTIONS).map((a) => pin(a, parsed.snapshot));
+  const planned = parsed.actions.slice(0, MAX_ACTIONS).map((a) => pin(a, parsed.snapshot, text));
   planned.sort((a, b) => isRestore(b) - isRestore(a));
   for (const action of planned) {
     if (action.command === "done" && ++dones > MAX_DONE) {
@@ -469,6 +528,7 @@ async function work(c) {
       continue;
     }
     let data;
+    c.acted = true; // from here on, something may have changed
     try {
       data = await runAction(c, action, lastAdded);
     } catch (e) {
@@ -508,6 +568,23 @@ async function work(c) {
   for (const m of messages.slice(1)) await call(c, "POST", "", m);
 }
 
+// Runs the job and ALWAYS edits the "thinking..." message, whatever happens
+async function work(c) {
+  const quote = `> ${c.opts.text.slice(0, 300).replace(/\n/g, " ")}\n`;
+  try {
+    await timeLimit(workInner(c), budgetOf(c.env), "The job");
+  } catch (e) {
+    console.error("t failed:", e.message);
+    const slow = /timed out/.test(e.message);
+    const content = c.acted
+      ? `${quote}⚠️ ${slow ? "That took too long" : "Something went wrong"} part-way, so I can't be sure everything finished. Check /todo before sending it again.`
+      : slow
+        ? `${quote}⚠️ The AI took too long to answer, so nothing was changed. Please send it again.`
+        : `${quote}⚠️ Something went wrong on my side (${e.message.slice(0, 300)}). Nothing was changed. Please try again.`;
+    await call(c, "PATCH", "/messages/@original", { content }).catch((err) => console.error("could not edit reply:", err.message));
+  }
+}
+
 export const t = {
   definition: {
     name: "t",
@@ -519,7 +596,7 @@ export const t = {
     const userId = c.interaction.member?.user?.id ?? c.interaction.user?.id;
     if (userId !== c.env.MY_USER_ID) return reply("This bot is private.");
     // The AI takes longer than Discord's 3-second limit: say "thinking…" now, edit the reply when done
-    c.ctx.waitUntil(work(c));
+    c.ctx.waitUntil(work(c).catch((e) => console.error("t:", e.message)));
     return Response.json({ type: InteractionResponseType.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE });
   },
 };

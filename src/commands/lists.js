@@ -1,5 +1,5 @@
 import { COLORS } from "../config.js";
-import { allHandled, dailyEmbeds, dailyTitle, parsePositions, setStates, syncDaily } from "../daily.js";
+import { allHandled, dailyEmbeds, dailyTitle, parsePositions, recordChange, setStates, syncDaily } from "../daily.js";
 import { buildDigest } from "../digest.js";
 import { reply, replyEmbeds } from "../discord.js";
 import { buildTodoBlocks, packEmbeds } from "../render.js";
@@ -72,9 +72,9 @@ export const daily = {
     description: "Today's checklist: see it, tick things off, or cross them off",
     type: 1,
     options: [
-      { name: "tick", description: "Position numbers done for today, e.g. 1,3 or 1-3 or all", type: 3, required: false },
-      { name: "cross", description: "Position numbers you're skipping today, e.g. 2", type: 3, required: false },
-      { name: "untick", description: "Position numbers to put back to untouched, e.g. 1", type: 3, required: false },
+      { name: "tick", description: "Done for today: positions (1,3 · 1-3 · all) or words from the title (maybank)", type: 3, required: false },
+      { name: "cross", description: "Skipping today: positions or words from the title", type: 3, required: false },
+      { name: "untick", description: "Put back to untouched: positions or words from the title (e.g. maybank)", type: 3, required: false },
     ],
   },
 
@@ -95,8 +95,14 @@ export const daily = {
       const valid = new Set(snap.items.map((i) => i.pos));
       const parsed = [];
       for (const [key, state, label] of changes) {
-        const p = parsePositions(opts[key], valid);
-        if (p.error) return reply(`⚠️ I couldn't read ${p.error} for \`${key}\`. Use position numbers like \`1,3\` or \`1-3\` or \`all\`.`);
+        const p = parsePositions(opts[key], valid, snap.items);
+        if (p.error) {
+          return reply(`⚠️ I couldn't read ${p.error} for \`${key}\`. Use position numbers like \`1,3\` or \`1-3\` or \`all\`, or words from an item's title like \`maybank\`.`);
+        }
+        if (p.noMatch) return reply(`⚠️ Nothing on today's checklist matches "${p.noMatch}". Nothing was changed.`);
+        if (p.ambiguous) {
+          return reply(`⚠️ "${p.ambiguous}" matches more than one item (${p.options.join("; ")}). Be more specific or use the number. Nothing was changed.`);
+        }
         if (p.missing) {
           return reply(`⚠️ There's no item ${p.missing.join(", ")} on today's checklist (it has 1–${Math.max(...valid)}). Nothing was changed.`);
         }
@@ -109,8 +115,16 @@ export const daily = {
           seen.add(n);
         }
       }
+      // Remember what these items were before, so /undo can reverse this change
+      const before = [...seen].sort((a, b) => a - b).map((pos) => {
+        const it = snap.items.find((i) => i.pos === pos);
+        return { pos, title: it.title, state: it.state ?? null };
+      });
       for (const p of parsed) await setStates(env, snap.day, p.positions, p.state);
-      content = parsed.map((p) => `${p.label}: ${p.positions.join(", ")}`).join("\n");
+      await recordChange(env, snap.day, before);
+      content = parsed
+        .map((p) => `${p.label}: ${p.positions.map((n) => `${n}) ${snap.items.find((i) => i.pos === n).title}`).join(", ")}`)
+        .join("\n");
       snap = await syncDaily(env, now);
     }
 
